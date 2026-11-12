@@ -77,6 +77,36 @@ def estimate_text(text: str) -> int:
     return math.ceil(cjk * _CJK_TOKENS_PER_CHAR + (len(text) - cjk) * _OTHER_TOKENS_PER_CHAR)
 
 
+def json_string_counts(text: str) -> tuple[int, int]:
+    """把 text 当作 **JSON 字符串值**时，转义后的 (cjk 字符数, 其它字符数)。
+
+    ★ 为什么必须按**转义后**算。 工具输出是 JSON：引号、反斜杠、换行都变成
+      **两个**字符。按原文估会低估最多一倍 —— 引号密集的文件（JSON 数据、
+      带字符串的代码）实测膨胀 1.2x，页预算因此被击穿，运行时会在 read_file
+      说"这就是全部"（has_more=false）**之后**又截一刀，模型于是收到"没有下一页
+      了，可内容明显被截"这种自相矛盾的信号，转而去翻不存在的页。
+
+    ★ 为什么返回**计数**而不是 token 数。 估算公式是线性的、只有最后一次 ceil，
+      所以先累加计数、最后算一次 ceil 才是精确值。逐行各算一次 ceil 会多出
+      O(行数) 的误差（每行最多 +1 token），一页上千行时误差可达几百 token，
+      页面会无谓变小 5%。
+    """
+    esc = json.dumps(text, ensure_ascii=False)[1:-1]   # 去掉 json.dumps 加的外层引号
+    cjk = sum(1 for ch in esc if _is_cjk(ch))
+    return cjk, len(esc) - cjk
+
+
+def tokens_from_counts(cjk: int, other: int) -> int:
+    """由字符计数算 token 估算 —— 与 estimate_text 同一套系数，只 ceil 一次。
+
+    ★ 两把尺子必须一致。 estimate_text 与本函数共用 _CJK_TOKENS_PER_CHAR /
+      _OTHER_TOKENS_PER_CHAR，所以"按计数累加"和"一次性估算"给出同一个数：
+      estimate_text(t) == tokens_from_counts(*json_string_counts(t))。
+      测试钉住这一条 —— 两把尺子打架会让页预算和运行时上限互相看不对。
+    """
+    return math.ceil(cjk * _CJK_TOKENS_PER_CHAR + other * _OTHER_TOKENS_PER_CHAR)
+
+
 # 截断时头:尾的字符配比。开头通常带"这是什么"（文件头、导入、标题），结尾带
 # "结果如何"（报错栈、汇总行），两头都比中间值钱；头多给一点是因为开头决定模型
 # 能不能看懂后面。
@@ -86,7 +116,7 @@ _TRUNCATE_HEAD_RATIO = 0.75
 _MIN_MARKER = "…[截断]…"
 
 
-def truncate_tool_output(text: str, max_tokens: int) -> str:
+def truncate_tool_output(text: str, max_tokens: int, reason: str = "per_call") -> str:
     """把单次工具输出压到 estimate_text(结果) <= max_tokens；不超限则原样返回**同一对象**。
 
     超限时保留开头约 75%、结尾约 25% 的字符，中间换成一行说明原长度的标记。
@@ -96,7 +126,13 @@ def truncate_tool_output(text: str, max_tokens: int) -> str:
       "截完一定放得下"。estimate_text 对 (head, tail) 同时增长是单调的（多一个字符
       只会多不会少），所以能二分"保留字符总数 k"，标记本身的开销一并计入。
 
-    ★ 确定性：结果只由 (text, max_tokens) 决定，不读时间/随机数/环境。它会被写进
+    ★ reason 区分**两种截断原因**，文案必须不同 —— 模型据此判断该怎么办：
+        "per_call"：这个工具自己返回的太多，被单次上限截短（重试没用）。
+        "round"  ：一轮的工具输出总额度用完了，被总闸截短（**下一轮**单独调用
+                   才有完整结果）。混用文案会让模型以为"文件被截短了"，
+                   于是去翻不存在的页 —— 这正是分页要消灭的失败模式。
+
+    ★ 确定性：结果只由 (text, max_tokens, reason) 决定，不读时间/随机数/环境。它会被写进
       幂等表和 transcript，并成为之后每次请求的前缀 —— 同一输入两次得到不同字节，
       会让前缀缓存失效，也会让崩溃恢复补回的内容和当初模型看到的对不上。
 
@@ -108,10 +144,17 @@ def truncate_tool_output(text: str, max_tokens: int) -> str:
         return text
 
     n_chars = len(text)
-    marker = (
-        f"\n…[运行时截断：原输出 {n_chars} 字符，约 {estimate_text(text)} token，"
-        f"超过单次上限 {max_tokens} token；中间部分已省略，以下为结尾部分]…\n"
-    )
+    if reason == "round":
+        marker = (
+            f"\n…[运行时截断：原输出 {n_chars} 字符，约 {estimate_text(text)} token，"
+            f"本轮工具输出总预算只剩 {max_tokens} token；中间部分已省略，以下为结尾部分。"
+            f"如需完整结果，请在下一轮单独调用该工具]…\n"
+        )
+    else:
+        marker = (
+            f"\n…[运行时截断：原输出 {n_chars} 字符，约 {estimate_text(text)} token，"
+            f"超过单次上限 {max_tokens} token；中间部分已省略，以下为结尾部分]…\n"
+        )
 
     def build(k: int) -> str:
         head = int(k * _TRUNCATE_HEAD_RATIO)

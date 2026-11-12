@@ -915,3 +915,68 @@ def test_noop_is_reported_as_noop_even_when_an_ignored_checkpoint_exists(db):
     compacted = [json.loads(p) for t, p in events if t == "compacted"]
     assert compacted == [{"ok": False, "reason": "noop"}]
     assert turn.boundary is None
+
+
+# ===========================================================================
+# 12. 检查点回收：压缩器写完新检查点后，把更旧的回收掉
+# ===========================================================================
+
+def test_compressor_prunes_old_checkpoints_after_writing_a_new_one(db):
+    """压缩成功后，旧的检查点被回收到 keep 条。
+
+    检查点是**派生数据**（原始 messages 一条不删），所以可以回收；读侧只取
+    最新一条，回收不影响任何读结果。
+    """
+    llm = SummaryLLM(text="SUMMARY-GC")
+    sid, ctx = _seed_for_compressor(db, rounds=3)
+    rows, seqs = db._load_rows(sid, from_seq=0)
+    assistants = [s for s, m in zip(seqs, rows) if m.role == "assistant"]
+    # 手工落两条更早的检查点（模拟"这个会话已经压过两次"）
+    db.append_compaction(sid, assistants[0], "旧摘要-1")
+    db.append_compaction(sid, assistants[1], "旧摘要-2")
+    assert _n_compactions(db) == 2
+
+    compressor = LLMCompressor(db, WINDOW, llm=llm, keep=2)
+    compressor.compress(_turn(sid, ctx.messages, ctx.seqs))
+
+    # 新检查点写入 → 3 条 → 回收到 keep=2
+    assert _n_compactions(db) == 2
+    boundary, summary = db.latest_compaction(sid)
+    assert summary.endswith("SUMMARY-GC")            # 最新一条是刚写的这条
+    assert boundary > assistants[1]
+
+
+def test_prune_failure_does_not_fail_the_compression(db, monkeypatch):
+    """回收失败只是 housekeeping 出问题，不能把"压缩成功"变成"压缩失败"。
+
+    检查点已经写好、摘要已经生效；旧行没删掉只是多占一点存储。
+    """
+    llm = SummaryLLM(text="SUMMARY-GC")
+    sid, ctx = _seed_for_compressor(db)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("prune 炸了")
+
+    monkeypatch.setattr(db, "prune_compactions", boom)
+    compressor = LLMCompressor(db, WINDOW, llm=llm, keep=2)
+
+    compressor.compress(_turn(sid, ctx.messages, ctx.seqs))   # 不抛就算过
+
+    # 检查点照样生效
+    boundary, summary = db.latest_compaction(sid)
+    assert summary.endswith("SUMMARY-GC")
+    assert db.load_context(sid).boundary == boundary
+
+
+def test_compactions_keep_is_read_from_the_config(db, monkeypatch):
+    """keep 由配置驱动：build_compression 把它交给压缩器。"""
+    from mini_agent.config import _load_settings
+    from mini_agent.context.compressor import build_compression
+
+    monkeypatch.setenv("MINI_AGENT_COMPACTION_KEEP_CHECKPOINTS", "5")
+    comp = build_compression(db)
+    assert comp["compressor"].keep == 5
+
+    monkeypatch.setenv("MINI_AGENT_COMPACTION_KEEP_CHECKPOINTS", "0")
+    # 坏值 → 退回默认 3
+    assert _load_settings().compactions_keep == 3

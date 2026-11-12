@@ -31,6 +31,9 @@ htmlcov/
 *_pb2.pyi
 *_pb2_grpc.py
 
+# 个人学习笔记：设计讨论记录，不入库
+docs/question_two.md
+
 # IDE
 .idea/
 .vscode/

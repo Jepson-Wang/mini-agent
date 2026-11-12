@@ -48,6 +48,10 @@ _INTERRUPTED = json.dumps(
 # 常量,两边口径不会分叉。
 _BOUNDARY_ROLES = ("user", "assistant")
 
+# M4：沿 parent_session_id 往上找根会话时的**最大步数**。正常树深 1-2 层，
+# 32 足够；它是防御环形引用和坏数据的闸 —— 超过就停在当前节点，不无限循环。
+_MAX_LINEAGE_DEPTH = 32
+
 
 @dataclass(frozen=True)
 class LoadedContext:
@@ -341,6 +345,65 @@ class MiniSessionDB:
                     "SELECT 1 FROM sessions WHERE session_id = ? LIMIT 1;", (session_id,)
                 ).fetchone()
         return row is not None
+
+    # ---------- M4：谱系链 + spawn 预算 ----------
+
+    def session_lineage(self, session_id: str) -> tuple[str | None, int, int]:
+        """返回 (parent_session_id, depth, spawn_budget_used)。会话不存在时返回 (None, 0, 0)。
+
+        ★ 为什么要读库而不是记在 Agent 实例上：Agent 是**无状态**的，一个实例服务
+          所有会话（见 agent.Agent 的说明）。深度是**会话**的属性，不是实例的 ——
+          同一个实例同时跑 root 会话和它的子会话时，实例上的 depth 毫无意义。
+        """
+        with self._db_guard(f"session_lineage(session={session_id})"):
+            with self._read() as c:
+                row = c.execute(
+                    "SELECT parent_session_id, depth, spawn_budget_used "
+                    "FROM sessions WHERE session_id = ? LIMIT 1;",
+                    (session_id,),
+                ).fetchone()
+        if row is None:
+            return (None, 0, 0)
+        return (row[0], int(row[1] or 0), int(row[2] or 0))
+
+    def root_session_id(self, session_id: str) -> str:
+        """沿 parent_session_id 一路往上找这棵树的根会话。
+
+        ★ 谱系链可能**断**（父会话被删、库是从别处拼的）。断链时**返回自己**：
+          "我是我树的根"是个安全假设 —— spawn 预算记在这个会话上，总比抛异常、
+          或者把预算记到一个查不到的会话上强。链长有上限，防御环形引用。
+        """
+        current = session_id
+        for _ in range(_MAX_LINEAGE_DEPTH):
+            parent, _depth, _used = self.session_lineage(current)
+            if not parent:
+                return current
+            if parent == current:
+                return current
+            current = parent
+        return current
+
+    def try_consume_spawn(self, root_session_id: str, limit: int) -> bool:
+        """在全树的根会话上原子地占一个 spawn 名额。成功返回 True。
+
+        ★ 为什么记在**根**上而不是各会话自己头上：预算的意义是"这棵树总共能
+          开多少个子代理"。每个子会话自己记一份的话，深度 1 时限制形同虚设
+          （每个子代理都能再开 limit 个）。记在根上，一棵树共用一个池子。
+
+        ★ 为什么用 UPDATE ... WHERE 而不是"读出来 +1 再写回去"：并发两个委派
+          会同时读到同一个值，于是都通过检查 —— 预算被超发。UPDATE 的 WHERE
+          条件让数据库自己判并发：只有一条能改成功（rowcount == 1）。
+        """
+        if limit <= 0:
+            return False
+        with self._db_guard("try_consume_spawn"):
+            with self._write_txn() as c:
+                cur = c.execute(
+                    "UPDATE sessions SET spawn_budget_used = spawn_budget_used + 1 "
+                    "WHERE session_id = ? AND spawn_budget_used < ?;",
+                    (root_session_id, limit),
+                )
+                return cur.rowcount == 1
 
     def ensure_session(
         self, session_id: str, parent_session_id: str | None = None, depth: int = 0
@@ -749,6 +812,40 @@ class MiniSessionDB:
         if row is None:
             return None
         return row["first_kept_seq"], row["summary"]
+
+    def prune_compactions(self, session_id: str, keep: int = 3) -> int:
+        """删掉该 session 除最新 keep 条以外的检查点，返回删除的行数。
+
+        ★ 为什么可以删。 检查点是**派生数据**：原始 messages 一条不删，随时可以
+          重新压出来。读侧（load_context / latest_compaction）**只取最新一条**，
+          所以删掉更旧的行不改变任何读结果 —— 这是"派生缓存"而不是"事实日志"，
+          与 messages 表的 append-only 语义不冲突。
+
+        ★ keep 的下限是 1。 最新一条永远不删：滚动总结的 previous 来自
+          latest_compaction，删了它下一次滚动总结就失去了基线。
+
+        ★ 单条 SQL 完成"查 + 删"。 分两步（先 SELECT 最新的 N 条、再 DELETE 其余）
+          是经典的 TOCTOU：两个进程同时压缩时，各自算出的"要保留哪些"可能不一致。
+          一条 DELETE ... NOT IN (SELECT ... LIMIT ?) 让判定和删除在同一个写事务里
+          原子完成。
+
+        ★ 并发安全。 走 _write_txn（持 _conn_lock + BEGIN IMMEDIATE），与
+          append_compaction 同一条路径。被删的行 boundary 严格小于当前最大，
+          而并发写入的 boundary 严格递增 —— 所以并发压缩写入的那条永远不会被误删。
+
+        失败由 _db_guard 收敛成 PersistenceError；调用方（压缩器）只记日志。
+        """
+        keep = max(1, int(keep))
+        with self._db_guard(f"prune_compactions(session={session_id}, keep={keep})"):
+            with self._write_txn() as c:
+                cur = c.execute(
+                    "DELETE FROM compactions WHERE session_id = ? "
+                    "AND first_kept_seq NOT IN ("
+                    "  SELECT first_kept_seq FROM compactions WHERE session_id = ?"
+                    "  ORDER BY first_kept_seq DESC LIMIT ?);",
+                    (session_id, session_id, keep),
+                )
+                return cur.rowcount
 
     def last_user_content_before(self, session_id: str, seq: int) -> str | None:
         """seq 之前（不含）最后一条 role=user 的原始 content；没有则 None。

@@ -124,12 +124,17 @@ _EVENT_TYPES = {
     "tool_result": agent_pb2.EVENT_TYPE_TOOL_RESULT,
     "finished": agent_pb2.EVENT_TYPE_FINISHED,
     "error": agent_pb2.EVENT_TYPE_ERROR,
-    # 压缩进度。proto 里还没有专门的枚举（加枚举要重新生成 gen/、Go 侧同步处理，
-    # 是跨仓库的改动），先显式按 UNSPECIFIED 发出，Go 那侧照样拿得到 payload 文本。
-    # ★ 显式登记意味着 _event 里"未登记类型"那条告警**不会**再响 —— 这是刻意的：
-    #   每次压缩都打一条告警会淹没真正的"忘了对齐"信号。等 proto 加了枚举再改映射。
-    "compacting": agent_pb2.EVENT_TYPE_UNSPECIFIED,
-    "compacted": agent_pb2.EVENT_TYPE_UNSPECIFIED,
+    # 压缩进度。proto 里已有专门的枚举（EVENT_TYPE_COMPACTING / _COMPACTED），
+    # Go 那侧也认得 —— 不再按 UNSPECIFIED 发。
+    # ★ 为什么现在能改了：以前发 UNSPECIFIED，Go 那侧每次压缩都会收到一条
+    #   "未知类型的事件"告警。而那条告警的意义是"对面升级了、我们没跟上"——
+    #   拿它报"对面没跟上"的日常事件，信号就被稀释了：真漏了某个新事件时，
+    #   这条告警已经淹没在压缩告警里。
+    # ★ 两边必须同时升级。 Go 侧还没认这两个枚举时，它们会落进 toEvent 的
+    #   EventUnknown 分支（照样往下发、只多一条 Warn）—— 不会错认成别的类型，
+    #   因为 proto3 的枚举是开放的、老客户端遇到不认识的值只当 unknown。
+    "compacting": agent_pb2.EVENT_TYPE_COMPACTING,
+    "compacted": agent_pb2.EVENT_TYPE_COMPACTED,
 }
 
 # 队列里的"没有更多事件了"标记。用独一无二的哨兵对象，不用 None ——
@@ -724,6 +729,7 @@ def serve(
         toolset=DEFAULT_TOOLSET,
         max_turns=settings.max_turns,
         max_tool_output_tokens=settings.tool_output_max_tokens,
+        max_tool_output_round_tokens=settings.tool_output_round_max_tokens,
         **build_compression(db),
     )
     servicer = AgentServicer(agent)

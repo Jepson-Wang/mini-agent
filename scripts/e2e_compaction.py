@@ -5,19 +5,23 @@
 
 用法（在仓库根目录）：
   python scripts/e2e_compaction.py --out-dir <临时目录> --dry-run   # 不联网：生成文件、校验估算与工具集
-  python scripts/e2e_compaction.py --out-dir <临时目录>             # 真实运行 S1 / S2 / S3，写 report.md
+  python scripts/e2e_compaction.py --out-dir <临时目录>             # 真实运行 S1 / S2 / S3 / S4，写 report.md
 
 场景（每个场景一个**独立子进程**）：
-  S1  压缩链路：window=8000、cap=2500，链式读 5 个约 2.2k token 的文件，期望压缩 3~4 次
-  S2  工具输出截断：cap=300，读一个约 3k token 的文件，落库内容 <= 300 token 且与幂等表一致
+  S1  压缩链路：window=8000、cap=3000，链式读 5 个约 2.2k token 的文件，期望压缩 3~4 次
+  S2  工具输出上限：cap=800，读一个约 3k token 的文件（远超上限 → 必须分页），
+     落库的每条 tool 结果都 <= cap，且与幂等表逐字节相等
   S3  无状态续跑：S1 的同一 session，新进程 + 新连接再问一句，不应再触发总结
+  S4  子代理委派：父把「读 s4.txt 找暗号」交给子代理，父只看得到总结 ——
+     断言**隔离**（子的工具输出不进父的上下文）+ 谱系（子会话 depth=1）
 
 设计要点：
   * 子进程在 import mini_agent **之前**已拿到全部配置（env 由父进程显式构造），
     import 后、开库前断言 settings.home 在 --out-dir 之下，否则立即退出。
   * DEEPSEEK_API_KEY 由 config 照常从 .env 读；脚本不读 .env、不打印、不写报告。
     报告里的有效配置只含 model / window / ratio / cap / home。
-  * 调用次数与 token 有硬上限（总计 40 次 / 15 万 token；分场景 S1<=14、S2<=4、S3<=3）。
+  * 调用次数与 token 有硬上限（总计 45 次 / 20 万 token；分场景 S1<=20、S2<=14、
+    S3<=3、S4<=8）。S4 的子代理调用也计入 —— 子代理同样花钱。
   * 产物（库、日志、报告）只写 --out-dir。
   * 质量类观察（答对 / 答错）只记录，不算断言失败。
 """
@@ -37,17 +41,43 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 SELF = Path(__file__).resolve()
 
-HARD_MAX_CALLS = 40
-HARD_MAX_TOKENS = 150_000
-SCENARIO_CALL_CAP = {"S1": 14, "S2": 4, "S3": 3}
+HARD_MAX_CALLS = 45
+HARD_MAX_TOKENS = 200_000
+# 每个场景的调用次数上限。
+# S1：链式读 5 个文件 + 摘要有损后重读，真机上会多来几轮。
+# S2：文件比单次上限大得多，模型必须一页一页读（每页 ~cap token），轮数天然更多。
+SCENARIO_CALL_CAP = {"S1": 20, "S2": 14, "S3": 3, "S4": 8}
 # 场景 -> (context_window, 单次工具输出上限)。S3 必须与 S1 同配置（同一份库、同一把指纹）。
+#
+# ★ page / round 是后来加的两道闸，必须**逐场景钉死**，否则场景测的就不是它想测的
+#   那件事了：
+#     page —— read_file 一页多大。S1 的文件约 2.2k token，靠"每个文件末尾告诉你下一个
+#       是谁"串起来读；分页预算一旦小于文件，模型就得先翻页才能看到末尾，场景的前提
+#       就变了。所以给足预算，让 read_file 一次读完整个文件 —— S1 测的是压缩链路，
+#       不是分页。
+#     round —— 一轮内所有工具输出的合计上限。S1/S2 每次只读一个文件，钉一个宽松值
+#       就是"这层闸在本场景里不生效"，场景测的仍然是**单次工具输出上限**那条。
+#     keep  —— 每个会话保留几条压缩检查点。钉一个大值：e2e 的断言是"每次成功压缩
+#       都留下了一个检查点"，而回收会把更旧的删掉 —— 那是另一个特性，有单测覆盖，
+#       不该混进这里让这条断言失真。
+#
+# ★ page 与 cap 的关系：page 会被**单次上限压住**（见 config.file_page_max_tokens）。
+#   一页若比单次上限大，read_file 会自己把页面收窄到单次上限以内（它按最终 JSON
+#   计费，且知道本轮剩余额度），所以运行时**不会**再在"has_more=false"之后截一刀 ——
+#   模型收到的"这就是全部"和"内容确实被截"不会自相矛盾。
+#   真机上一版就是反着来的：运行时在 read_file 说"这就是全部"之后把它截短，模型
+#   只能去猜 offset、翻并不存在的页，把调用预算烧光。
+#   所以这里 page 一律 >= cap —— 但真正生效的是 min(page, cap)。
 SCENARIO_CFG = {
-    "S1": {"window": 8000, "cap": 2500},   # 8000
-    "S2": {"window": 128_000, "cap": 300},
-    "S3": {"window": 8000, "cap": 2500},
+    "S1": {"window": 8000, "cap": 3000, "page": 4000, "round": 8000, "keep": 8},
+    "S2": {"window": 128_000, "cap": 800, "page": 8000, "round": 32_000, "keep": 8},
+    "S3": {"window": 8000, "cap": 3000, "page": 4000, "round": 8000, "keep": 8},
+    # S4 测委派：父把活交给子代理，父只看得到总结。窗口给大一点 —— 这个场景
+    #   根本不测压缩，给小窗口会让压缩插进来搅浑"是不是隔离生效了"。
+    "S4": {"window": 128_000, "cap": 3000, "page": 4000, "round": 8000, "keep": 8},
 }
 # 场景 -> 子目录（S3 复用 S1 的 home / workspace）
-SCENARIO_DIR = {"S1": "s1", "S2": "s2", "S3": "s1"}
+SCENARIO_DIR = {"S1": "s1", "S2": "s2", "S3": "s1", "S4": "s4"}
 
 EXIT_HOME_OUTSIDE = 3
 EXIT_NO_KEY = 4
@@ -115,6 +145,12 @@ def make_big_file(filler_chars: int) -> str:
     mid = "\n暗号乙：赤松-9482。\n"
     last = "\n暗号丙：白榆-5601。"
     return first + _filler(rng, half) + mid + _filler(rng, filler_chars - half) + last
+
+
+def make_s4_file(filler_chars: int) -> str:
+    """S4 用：开头一条验证暗号（子代理要读的就是这个）。"""
+    rng = random.Random(4000)
+    return "验证暗号：柏舟-2286。\n" + _filler(rng, filler_chars)
 
 
 # ---------------------------------------------------------------------------
@@ -226,6 +262,30 @@ def _measure_tool_msg(read_file, name: str) -> tuple[int, str]:
     return estimate_message(Message(role="tool", tool_call_id="x", content=result)), result
 
 
+def _measure_file(ws: Path, name: str) -> tuple[int, str]:
+    """文件**本身**的估算 token 数。
+
+    ★ 分页之后"工具消息有多大"不再等于"文件有多大" —— 工具消息只是一页。
+      要标定"这个文件有多大"，必须直接量文件，不能拿一页的工具消息当代理。
+    """
+    from mini_agent.context.tokens import estimate_text
+
+    text = (ws / name).read_text(encoding="utf-8")
+    return estimate_text(text), text
+
+
+def _calibrate_file(ws: Path, name: str, builder, lo: int, hi: int, target: int) -> int:
+    """调文件长度，直到**文件本身**的估算 token 落在 [lo, hi]。失败抛 RuntimeError。"""
+    chars = 3400
+    for _ in range(14):
+        (ws / name).write_bytes(builder(chars).encode("utf-8"))
+        t, _text = _measure_file(ws, name)
+        if lo <= t <= hi:
+            return t
+        chars += int((target - t) / 0.55)
+    raise RuntimeError(f"{name} 无法校准到 [{lo}, {hi}]，最后 T={t}")
+
+
 def _calibrate(ws: Path, name: str, builder, lo: int, hi: int, target: int, read_file) -> int:
     """调文件长度，直到 read_file 返回的 tool 消息估算 T 落入 [lo, hi]。失败抛 RuntimeError。"""
     chars = 3400
@@ -278,6 +338,8 @@ def child_main(args) -> int:
             "window": settings.context_window,
             "ratio": settings.compress_trigger_ratio,
             "cap": settings.tool_output_max_tokens,
+            "page": settings.file_page_max_tokens,
+            "round": settings.tool_output_round_max_tokens,
             "compression": settings.compression_enabled,
             "max_turns": settings.max_turns,
             "home": str(home),
@@ -297,11 +359,17 @@ def child_main(args) -> int:
         print(f"[{scenario}] 工作区不在 --out-dir 之下，拒绝运行", file=sys.stderr)
         return EXIT_HOME_OUTSIDE
 
-    # ---- 工具集：显式 {"file"}，且恰为三个文件工具 ----
-    probe = Agent(db=None, toolset={"file"})  # type: ignore[arg-type]  # 只为取工具定义
+    # ---- 工具集：S1/S2/S3 显式 {"file"}；S4 还要 "delegate"（委派场景）----
+    parent_toolset = {"file", "delegate"} if scenario == "S4" else {"file"}
+    probe = Agent(db=None, toolset=parent_toolset)  # type: ignore[arg-type]  # 只为取工具定义
     names = _tool_names(probe)
-    _check(results, "toolset 恰为 {list_dir, read_file, write_file}",
-           names == {"list_dir", "read_file", "write_file"}, f"实际: {sorted(names)}")
+    if scenario == "S4":
+        _check(results, "toolset = 三个文件工具 + delegate_task",
+               names == {"list_dir", "read_file", "write_file", "delegate_task"},
+               f"实际: {sorted(names)}")
+    else:
+        _check(results, "toolset 恰为 {list_dir, read_file, write_file}",
+               names == {"list_dir", "read_file", "write_file"}, f"实际: {sorted(names)}")
 
     # ---- 准备文件（联网之前校验估算）----
     try:
@@ -319,9 +387,15 @@ def child_main(args) -> int:
                        all(2100 <= t <= 2400 for t in ts), f"T={ts}")
         elif scenario == "S2":
             ws.mkdir(parents=True, exist_ok=True)
-            t = _calibrate(ws, "big.txt", make_big_file, 2700, 3500, 3000, read_file)
+            # ★ 量**文件本身**：分页之后工具消息只是一页，拿它当文件大小是量错了。
+            t = _calibrate_file(ws, "big.txt", make_big_file, 2700, 3500, 3000)
             out["file_tokens"] = [t]
             _check(results, "S2 文件估算 T 落在 [2700, 3500]", True, f"T={t}")
+        elif scenario == "S4":
+            ws.mkdir(parents=True, exist_ok=True)
+            t = _calibrate_file(ws, "s4.txt", make_s4_file, 900, 1500, 1200)
+            out["file_tokens"] = [t]
+            _check(results, "S4 文件估算 T 落在 [900, 1500]", True, f"T={t}")
     except Exception as e:  # 校准失败 = 联网前中止
         print(f"[{scenario}] 准备文件失败: {e}", file=sys.stderr)
         _check(results, "文件准备 / 估算校验", False, str(e))
@@ -340,15 +414,23 @@ def child_main(args) -> int:
     comp = build_compression(db)
     agent = Agent(
         db=db,
-        toolset={"file"},
+        toolset=parent_toolset,
         max_turns=settings.max_turns,
         max_tool_output_tokens=settings.tool_output_max_tokens,
+        # ★ 轮次总闸也得传进去。 漏了它的话 SCENARIO_CFG 里的 round 就是**死的**
+        #   —— 场景号称在测这一层，实际上一行代码都没生效。
+        max_tool_output_round_tokens=settings.tool_output_round_max_tokens,
         **comp,
     )
     _check(results, "压缩已装配（compressor 与 policy 非空）",
            agent.compressor is not None and agent.policy is not None)
-    _check(results, "Agent 工具定义恰为三个文件工具",
-           _tool_names(agent) == {"list_dir", "read_file", "write_file"})
+    if scenario == "S4":
+        _check(results, "Agent 工具定义 = 三个文件工具 + delegate_task",
+               _tool_names(agent) == {"list_dir", "read_file", "write_file", "delegate_task"},
+               f"实际: {sorted(_tool_names(agent))}")
+    else:
+        _check(results, "Agent 工具定义恰为三个文件工具",
+               _tool_names(agent) == {"list_dir", "read_file", "write_file"})
 
     if scenario == "S1":
         sid = db.create_session()
@@ -363,6 +445,14 @@ def child_main(args) -> int:
         user_msg = (
             "请读取 big.txt，并告诉我：暗号甲、暗号乙、暗号丙分别是什么。"
             "如果文件内容不完整或你没能看到某一部分，请明确说明。"
+        )
+    elif scenario == "S4":
+        sid = db.create_session()
+        # ★ 明确要求委派：这个场景测的就是"父把活交给子、子回总结"这条链路。
+        #   不点名的话模型可能自己 read_file 就把活干了 —— 那就测不到隔离了。
+        user_msg = (
+            "请把「读取工作区里的 s4.txt，找出里面的验证暗号」这件活**委派给一个子代理**去做，"
+            "你自己不要直接读那个文件。拿到子代理的总结后，把暗号告诉我。"
         )
     else:  # S3
         sid = args.session
@@ -441,7 +531,7 @@ def child_main(args) -> int:
         out["read_order"] = reads
         if multi:
             findings.append(f"观察：assistant #{multi} 一轮调用了多个工具（该轮是最新一轮时不可压缩，"
-                            f"属已知限制：单轮多工具的总量不设上限）")
+                            f"但**总量**有闸：轮次总闸按调用顺序贪心分配，后面的工具可能只拿到占位）")
         rereads = len(reads) - len(set(reads))
         if rereads:
             findings.append(f"观察：模型重读了 {rereads} 次文件（读取顺序 {reads}）—— 摘要有损时"
@@ -456,7 +546,16 @@ def child_main(args) -> int:
         _check(results, "每份 summary 以逐字原话章节开头",
                bool(ckpts) and all(r["summary"].startswith(VERBATIM_HEADER) for r in ckpts))
         n_trunc = sum(1 for m in rows if m.role == "tool" and "运行时截断" in (m.content or ""))
-        _check(results, "cap=2500 下没有工具输出被截断（文件 T<=2400）", n_trunc == 0, f"被截断 {n_trunc} 条")
+        _check(results, f"cap={settings.tool_output_max_tokens} 下没有工具输出被截断（文件 T<=2400）",
+               n_trunc == 0, f"被截断 {n_trunc} 条")
+        # ★ "分页截断"是 read_file **自己**按页预算收窄页面（设计如此），与上面的
+        #   "运行时截断"是两回事。S1 的文件本该一页读完 —— 一旦出现，说明页预算
+        #   不够（S1 测的是压缩链路，不是分页），链式场景的前提就变了。
+        n_page = sum(1 for m in rows if m.role == "tool" and "分页截断" in (m.content or ""))
+        if n_page:
+            findings.append(f"观察：{n_page} 条 read_file 结果被工具自己按页预算收窄了"
+                            f"（页预算 = min(page, cap) = {min(SCENARIO_CFG['S1']['page'], SCENARIO_CFG['S1']['cap'])}）"
+                            f"—— S1 的文件本该一页读完，链式读取的前提可能已变")
 
         # "变短"：每次成功压缩后的下一次主请求，prompt_tokens 小于 compacting 事件里的计数
         shorter: list[dict] = []
@@ -507,12 +606,59 @@ def child_main(args) -> int:
                     for tc in (m.tool_calls or []) if tc.name == "read_file"}
         read_rows = [m for m in rows if m.role == "tool" and m.tool_call_id in read_ids]
         _check(results, "S2 至少有 1 次 read_file 结果", bool(read_rows), f"实际 {len(read_rows)}")
+        cap = settings.tool_output_max_tokens
         if read_rows:
             content = read_rows[0].content or ""
             t = estimate_text(content)
             out["tool_content_tokens"] = t
-            _check(results, "estimate_text(read_file 结果) <= 300", t <= 300, f"T={t}")
-            _check(results, "read_file 结果含截断标记", "运行时截断" in content)
+            _check(results, f"estimate_text(read_file 结果) <= {cap}", t <= cap, f"T={t}")
+
+            # —— 断言分层：① 工具自己收窄了页面（设计如此）；② 运行时没背后来一刀 ——
+            #
+            # ① read_file 自己知道本轮/单次预算，返回里带分页元数据，note 说清
+            #    "本页到此为止、用 offset=N 续读"。它的标记是"分页截断"。
+            # ② 运行时截断（"运行时截断：原输出 N 字符…"）是**最后兜底**，正常路径
+            #    不该发生：它会把 JSON 截成两半，模型拿到无法解析的碎片，而且工具
+            #    已经对模型承诺过"这就是全部"（has_more=false），信号自相矛盾。
+            #    两处刻意用不同文案，才分得清是谁干的 —— 合成一条断言会把
+            #    "工具按设计收窄了页面"误判成"运行时截断了"。
+            try:
+                parsed = json.loads(content)
+                parse_err = ""
+            except Exception as e:
+                parsed = None
+                parse_err = f"{type(e).__name__}: {e}"
+            out["read_file_json_ok"] = parsed is not None
+            _check(results, "read_file 结果是合法 JSON（没有被截成两半）",
+                   isinstance(parsed, dict), parse_err or f"解析出 {type(parsed).__name__}")
+            if isinstance(parsed, dict):
+                meta = {k: parsed.get(k) for k in ("total_lines", "has_more", "next_offset")}
+                out["read_file_meta"] = meta
+                _check(results, "read_file 结果带分页元数据（total_lines / has_more）",
+                       isinstance(parsed.get("total_lines"), int)
+                       and isinstance(parsed.get("has_more"), bool),
+                       json.dumps(meta, ensure_ascii=False))
+                note = parsed.get("note") or ""
+                out["read_file_note"] = note
+                _check(results, "工具自己的分页说明存在（有下一页就说清怎么续读）",
+                       (not parsed.get("has_more")) or ("分页截断" in note and "offset=" in note),
+                       note[:160])
+                _check(results, "has_more=true 时给出可用的 next_offset（模型能接着翻页）",
+                       (not parsed.get("has_more")) or isinstance(parsed.get("next_offset"), int),
+                       f"next_offset={parsed.get('next_offset')!r}")
+            _check(results, "运行时截断未发生（结果里没有「运行时截断」标记）",
+                   "运行时截断" not in content,
+                   "工具自己给的页本应 <= 单次上限，运行时不该再截一刀")
+        runtime_cut = [m.tool_call_id for m in read_rows if "运行时截断" in (m.content or "")]
+        _check(results, "所有 read_file 结果都没有被运行时截断",
+               not runtime_cut, f"被截断 {len(runtime_cut)} 条: {runtime_cut[:3]}")
+        # ★ 落库的每一条 tool 结果都必须 <= 上限 —— 不管是哪一层截的（分页 or 运行时）。
+        #   这是"模型永远看不到超预算的工具输出"这条不变量的正面表述。
+        over = [(m.tool_call_id, estimate_text(m.content or ""))
+                for m in rows if m.role == "tool"
+                and estimate_text(m.content or "") > settings.tool_output_max_tokens]
+        _check(results, f"所有 tool 结果都 <= cap={settings.tool_output_max_tokens}",
+               not over, f"超限 {len(over)} 条: {over[:3]}")
         # 幂等表与 transcript：每一次工具调用都要逐字节相等（按 (assistant_seq, idx) 顺序配对）
         tool_contents = [m.content or "" for m in rows if m.role == "tool"]
         cached_contents = []
@@ -532,6 +678,86 @@ def child_main(args) -> int:
         out["quality"] = {
             "head_7314": "7314" in ans, "mid_9482": "9482" in ans, "tail_5601": "5601" in ans,
             "mentions_truncation": any(w in ans for w in ("截断", "不完整", "省略", "未能", "无法看到")),
+        }
+
+    elif scenario == "S4":
+        # ===== 委派场景：父把活交给子，父只看得到总结 =====
+        #
+        # ★ 这个场景的核心不变量是**隔离**：子代理读了文件、干了活，父的上下文里
+        #   必须**只有**"委派调用 + 总结"。子代理的 read_file 结果要是漏进父这边，
+        #   委派就退化成了"换个名字的同一件事"，上下文一点没省。
+        del_ids = {tc.id for m in rows if m.role == "assistant"
+                   for tc in (m.tool_calls or []) if tc.name == "delegate_task"}
+        del_rows = [m for m in rows if m.role == "tool" and m.tool_call_id in del_ids]
+        _check(results, "S4 父至少委派了 1 次", bool(del_rows), f"实际 {len(del_rows)}")
+
+        child_sid = ""
+        if del_rows:
+            try:
+                payload = json.loads(del_rows[0].content or "")
+            except Exception as e:
+                payload = {}
+                findings.append(f"委派结果不是合法 JSON：{e}")
+            out["delegate_payload"] = payload
+            _check(results, "委派结果没有 error", "error" not in payload,
+                   str(payload.get("error"))[:200])
+            _check(results, "委派结果带 summary 且非空",
+                   bool((payload.get("summary") or "").strip()),
+                   f"summary={str(payload.get('summary'))[:120]!r}")
+            _check(results, "委派结果是 completed",
+                   payload.get("status") == "completed", str(payload.get("status")))
+            child_sid = payload.get("child_session_id") or ""
+
+        if child_sid:
+            # 谱系：子会话挂在父会话下面，depth=1
+            with db._read() as c:
+                row = c.execute(
+                    "SELECT parent_session_id, depth FROM sessions WHERE session_id = ?;",
+                    (child_sid,),
+                ).fetchone()
+            _check(results, "子会话存在且挂在父会话下（depth=1）",
+                   row is not None and row[0] == sid and int(row[1] or 0) == 1,
+                   f"row={row} parent={sid}")
+            # ★ 隔离：子的工具调用在子会话里，不在父会话里
+            child_rows, _ = db._load_rows(child_sid, from_seq=0)
+            child_reads = [m for m in child_rows if m.role == "tool"]
+            _check(results, "子代理确实自己读了文件（子会话里有 tool 结果）",
+                   bool(child_reads), f"子会话 tool 消息 {len(child_reads)} 条")
+            parent_blob = json.dumps(
+                [{"role": m.role, "content": m.content} for m in rows], ensure_ascii=False
+            )
+            # 父的 transcript 里除了那条委派结果，不该有第二条 tool 消息
+            parent_tool_msgs = [m for m in rows if m.role == "tool"]
+            _check(results, "父的上下文里只有委派结果这一条 tool 消息（隔离生效）",
+                   len(parent_tool_msgs) == len(del_rows),
+                   f"父 {len(parent_tool_msgs)} 条 / 委派 {len(del_rows)} 条")
+            # ★ 父**自己不许**去读那个文件 —— 活要真的交出去。 只看"父只有一条
+            #   tool 消息"还不够：父完全可以自己 read_file 一次、再委派一次，
+            #   那样工具消息还是只有两条（委派结果 + 父自己那次），但活根本没
+            #   交出去，隔离也就没意义了。
+            parent_reads = [tc for m in rows if m.role == "assistant"
+                            for tc in (m.tool_calls or []) if tc.name == "read_file"]
+            _check(results, "父自己没有去读那个文件（活真的交出去了）",
+                   not parent_reads,
+                   f"父自己调了 {len(parent_reads)} 次 read_file")
+            # 子代理读到的原文，只允许**经由委派总结**出现在父这边
+            # ★ 判据是"子的**原始工具输出**不许出现在父的上下文里"，而不是
+            #   "暗号文本不许出现" —— 总结里本来就会引用暗号（那是子干完活
+            #   汇报结果），拿文本本身当判据会把正常的引用误判成泄漏。
+            leaked = [
+                (m.content or "")[:120] for m in child_rows
+                if m.role == "tool" and (m.content or "")[:120]
+                and (m.content or "")[:120] in parent_blob
+            ]
+            _check(results, "子代理的原始工具输出没有出现在父的上下文里",
+                   not leaked, f"泄漏片段: {leaked}")
+            out["child_transcript_len"] = len(child_rows)
+        _check(results, "运行完成（completed=True，无异常）",
+               error is None and bool(resp.get("completed")), str(error))
+        ans = out["final_answer"]
+        out["quality"] = {
+            "code_2286_in_answer": "2286" in ans,
+            "mentions_subagent": any(w in ans for w in ("子代理", "子 agent", "子代理的")),
         }
 
     else:  # S3
@@ -567,6 +793,10 @@ def scenario_env(name: str, out_dir: Path) -> dict[str, str]:
         "MINI_AGENT_COMPRESS_TRIGGER_RATIO": "0.5",
         "MINI_AGENT_COMPRESSION": "1",
         "MINI_AGENT_TOOL_OUTPUT_MAX_TOKENS": str(cfg["cap"]),
+        # 两道后来加的闸，逐场景钉死（见 SCENARIO_CFG 的注释）
+        "MINI_AGENT_FILE_PAGE_MAX_TOKENS": str(cfg["page"]),
+        "MINI_AGENT_TOOL_OUTPUT_ROUND_MAX_TOKENS": str(cfg["round"]),
+        "MINI_AGENT_COMPACTION_KEEP_CHECKPOINTS": str(cfg["keep"]),
         "MINI_AGENT_MAX_TURNS": "12",
         "MINI_AGENT_LOG_CONSOLE": "0",
         "ALLOW_WEB": "",
@@ -605,7 +835,7 @@ def render_report(out_dir: Path, results: dict[str, dict | None], totals: dict) 
     L.append("- key present: True（不记录其值）")
     L.append("")
     failed_all: list[str] = []
-    for name in ("S1", "S2", "S3"):
+    for name in ("S1", "S2", "S3", "S4"):
         d = results.get(name)
         L.append(f"## {name}")
         if not d:
@@ -676,7 +906,7 @@ def parent_main(args) -> int:
     # 阶段 1：不联网。生成文件 + 估算校验 + 工具集断言（每个场景一个子进程）
     print("== 阶段 1：dry-run（不联网）==")
     dry_results = {}
-    for name in ("S1", "S2"):
+    for name in ([args.only] if args.only else ["S1", "S2", "S4"]):
         code, data = run_child(name, out_dir, dry=True, max_calls=0, max_tokens=0)
         dry_results[name] = data
         bad = [a for a in (data or {}).get("assertions", []) if not a["ok"]]
@@ -694,7 +924,10 @@ def parent_main(args) -> int:
     totals = {"calls": 0, "tokens": 0}
     results: dict[str, dict | None] = {}
     s1_sid = ""
-    for name in ("S1", "S2", "S3"):
+    # ★ --only：只跑指定场景。 定向验证新功能时用它 —— 全量一次 20+ 次调用，
+    #   而新加的那条链路往往只需要其中一两个场景就够验。
+    wanted = [args.only] if args.only else ["S1", "S2", "S3", "S4"]
+    for name in wanted:
         if name == "S3" and not s1_sid:
             print("S3 跳过：S1 没有产生 session")
             results[name] = None
@@ -734,7 +967,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out-dir", required=True, help="所有产物（库 / 日志 / 报告）写到这里")
     ap.add_argument("--dry-run", action="store_true", help="不联网：只生成文件并做估算 / 工具集校验")
-    ap.add_argument("--scenario", choices=["S1", "S2", "S3"], help="（内部）子进程只跑这一个场景")
+    ap.add_argument("--scenario", choices=["S1", "S2", "S3", "S4"], help="（内部）子进程只跑这一个场景")
+    ap.add_argument("--only", choices=["S1", "S2", "S3", "S4"],
+                    help="只跑这一个场景（定向验证，省调用额度）")
     ap.add_argument("--max-calls", type=int, default=0, help="（内部）子进程调用次数上限")
     ap.add_argument("--max-tokens", type=int, default=0, help="（内部）子进程 token 上限")
     ap.add_argument("--session", default="", help="（内部）S3 要续跑的 session")

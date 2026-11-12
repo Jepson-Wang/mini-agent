@@ -451,3 +451,103 @@ def test_load_context_restores_real_tool_result_from_executed_keys(db):
     assert tool_msg.content != _INTERRUPTED
     assert ctx.seqs == [boundary, a_seq, None]
     assert len(ctx.seqs) == len(ctx.messages)
+
+
+# --------------------------------------------------------------------------
+# 11. 检查点回收：只保留最近 N 条，最新一条永远不删
+# --------------------------------------------------------------------------
+
+def test_prune_compactions_keeps_only_the_newest(db):
+    sid, seqs = _seed(db, n=8)
+    for seq in seqs[1:]:
+        db.append_compaction(sid, seq, f"摘要-{seq}")
+
+    removed = db.prune_compactions(sid, keep=2)
+
+    assert removed == 5                       # 落了 6 条，保留 2 条
+    assert _count_compactions(db) == 2
+    boundary, summary = db.latest_compaction(sid)
+    assert boundary == seqs[-1]               # 最新的一条还在
+    assert summary == f"摘要-{seqs[-1]}"
+
+
+def test_prune_compactions_never_deletes_the_newest_one(db):
+    """keep 的下限是 1：最新一条永远不删。
+
+    滚动总结的 previous 来自 latest_compaction，删了它下一次滚动总结就没有基线了。
+    """
+    sid, seqs = _seed(db, n=6)
+    for seq in seqs[1:]:
+        db.append_compaction(sid, seq, f"摘要-{seq}")
+
+    db.prune_compactions(sid, keep=1)
+
+    assert _count_compactions(db) == 1
+    assert db.latest_compaction(sid)[0] == seqs[-1]
+
+
+def test_prune_compactions_with_zero_keep_still_keeps_one(db):
+    """keep=0 也要留一条 —— 边界不是"删光"，是"至少留最新"。"""
+    sid, seqs = _seed(db, n=6)
+    for seq in seqs[1:]:
+        db.append_compaction(sid, seq, f"摘要-{seq}")
+
+    db.prune_compactions(sid, keep=0)
+
+    assert _count_compactions(db) == 1
+    assert db.latest_compaction(sid)[0] == seqs[-1]
+
+
+def test_prune_compactions_is_per_session(db):
+    """回收只影响自己那个 session。"""
+    sid_a, seqs_a = _seed(db, n=6)
+    sid_b, seqs_b = _seed(db, n=6)
+    for seq in seqs_a[1:]:
+        db.append_compaction(sid_a, seq, "a")
+    for seq in seqs_b[1:]:
+        db.append_compaction(sid_b, seq, "b")
+
+    db.prune_compactions(sid_a, keep=1)
+
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM compactions WHERE session_id = ?;", (sid_a,)
+    ).fetchone()[0] == 1
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM compactions WHERE session_id = ?;", (sid_b,)
+    ).fetchone()[0] == len(seqs_b) - 1
+
+
+def test_pruning_older_checkpoints_does_not_change_what_is_loaded(db):
+    """★ 回收不改变任何读结果。
+
+    检查点是**派生数据**（原始 messages 一条不删），读侧只取最新一条 ——
+    所以删掉更旧的行之后，load_context 拿到的 summary 和边界必须一模一样。
+    """
+    sid, seqs = _seed(db, n=8)
+    for seq in seqs[1:]:
+        db.append_compaction(sid, seq, f"摘要-{seq}")
+
+    before = db.load_context(sid)
+    db.prune_compactions(sid, keep=1)
+    after = db.load_context(sid)
+
+    assert after.boundary == before.boundary
+    assert after.summary == before.summary
+    assert [m.content for m in after.messages] == [m.content for m in before.messages]
+    # 原始消息一条没少（append-only 的事实层不受回收影响）
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM messages WHERE session_id = ?;", (sid,)
+    ).fetchone()[0] == len(seqs)
+
+
+def test_prune_compactions_is_idempotent(db):
+    sid, seqs = _seed(db, n=6)
+    for seq in seqs[1:]:
+        db.append_compaction(sid, seq, f"摘要-{seq}")
+
+    first = db.prune_compactions(sid, keep=2)
+    second = db.prune_compactions(sid, keep=2)
+
+    assert first > 0
+    assert second == 0
+    assert _count_compactions(db) == 2

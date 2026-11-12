@@ -103,6 +103,7 @@ def main() -> None:
         toolset=DEFAULT_TOOLSET,
         max_turns=settings.max_turns,
         max_tool_output_tokens=settings.tool_output_max_tokens,
+        max_tool_output_round_tokens=settings.tool_output_round_max_tokens,
         **build_compression(db),
     )
 

@@ -89,3 +89,38 @@ def test_default_model_is_deepseek_flash(monkeypatch):
     monkeypatch.delenv("MINI_AGENT_MODEL", raising=False)
     assert _load_settings().model == "deepseek-flash"
     assert Settings(deepseek_api_key="x").model == "deepseek-flash"
+
+
+# ---------------------------------------------------------------------------
+# 轮次总闸 < 单次上限：合法但要说出来
+# ---------------------------------------------------------------------------
+
+def test_round_cap_below_per_call_cap_warns_on_stderr(monkeypatch, capsys):
+    """★ 显式把总闸配得比单次上限小 → stderr 告警。
+
+    这是合法配置（"这一轮最多产出这么多"），只是**单次上限从此永远不可达**
+    —— 有效上限取两者小的。不说的话，运维会以为那个单次上限还在起作用。
+    """
+    from mini_agent.config import _load_settings
+
+    monkeypatch.setenv("MINI_AGENT_TOOL_OUTPUT_MAX_TOKENS", "12800")
+    monkeypatch.setenv("MINI_AGENT_TOOL_OUTPUT_ROUND_MAX_TOKENS", "1000")
+
+    s = _load_settings()
+    err = capsys.readouterr().err
+    assert s.tool_output_round_max_tokens == 1000
+    assert "MINI_AGENT_TOOL_OUTPUT_ROUND_MAX_TOKENS" in err
+    assert "不可达" in err
+
+
+def test_default_config_does_not_warn(monkeypatch, capsys):
+    """默认配置下总闸不小于单次上限，不该有任何告警。"""
+    from mini_agent.config import _load_settings
+
+    monkeypatch.delenv("MINI_AGENT_TOOL_OUTPUT_MAX_TOKENS", raising=False)
+    monkeypatch.delenv("MINI_AGENT_TOOL_OUTPUT_ROUND_MAX_TOKENS", raising=False)
+
+    s = _load_settings()
+    err = capsys.readouterr().err
+    assert s.tool_output_round_max_tokens >= s.tool_output_max_tokens
+    assert "不可达" not in err

@@ -119,6 +119,61 @@ def test_dispatch_injected_kwargs_reach_handler(isolated_registry):
     assert out == "hi@sess_1"
 
 
+# --- 洞 3：预算注入只给"声明了要"的工具 ---
+
+def test_budget_is_injected_only_into_budget_aware_tools(isolated_registry):
+    """★ 不声明 budget_aware 的工具**收不到**预算。
+
+    给了它一个 handler 不认识的参数 → signature.bind 抛 TypeError → 工具
+    **根本不会跑**，返回 "Invalid arguments"。那比不给额度糟得多：工具没跑
+    = 副作用没发生，而模型以为跑过了。
+    """
+    isolated_registry.register(name="plain", toolset="t", schema={"description": "x"},
+                               handler=lambda text="": f"plain:{text}")
+    out = isolated_registry.dispatch("plain", {"text": "hi"}, budget_tokens=500)
+    assert out == "plain:hi"
+
+
+def test_budget_aware_tool_receives_the_budget(isolated_registry):
+    isolated_registry.register(
+        name="aware", toolset="t", schema={"description": "x"},
+        handler=lambda text="", _budget_tokens=None: f"aware:{_budget_tokens}",
+        budget_aware=True,
+    )
+    out = isolated_registry.dispatch("aware", {"text": "hi"}, budget_tokens=500)
+    assert out == "aware:500"
+
+
+def test_model_cannot_supply_its_own_budget(isolated_registry):
+    """模型自带 _budget_tokens → 报错。
+
+    否则模型可以骗工具"你还有 8000 的额度"，让 read_file 返回一页超预算的内容，
+    绕过运行时对单条结果的硬上限。
+    """
+    isolated_registry.register(
+        name="aware", toolset="t", schema={"description": "x"},
+        handler=lambda text="", _budget_tokens=None: str(_budget_tokens),
+        budget_aware=True,
+    )
+    out = json.loads(
+        isolated_registry.dispatch("aware", {"_budget_tokens": 99999}, budget_tokens=100)
+    )
+    assert "conflict" in out["error"].lower()
+    assert "_budget_tokens" in out["error"]
+
+
+def test_read_file_is_registered_as_budget_aware(isolated_registry):
+    """出厂的 read_file 必须声明 budget_aware —— 它是唯一会"对模型承诺这是全部"
+    的工具，被运行时事后截断就等于自相矛盾。"""
+    from mini_agent.tools.builtin import file_tools as ft
+    from mini_agent.tools.registry import discover_builtin_tools
+
+    discover_builtin_tools()
+    entry = isolated_registry.get_entry("read_file")
+    assert entry is not None
+    assert entry.budget_aware is True
+
+
 # --- 洞 2：signature 无法内省时，dispatch 不能崩 ---
 
 def test_dispatch_runs_async_handler(isolated_registry):

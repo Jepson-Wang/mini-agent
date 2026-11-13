@@ -159,3 +159,38 @@ Anything both need (`DEFAULT_TOOLSET`) lives in `config.py`. Putting it in `__ma
 **Event types are a cross-repo contract, and `EVENT_TYPE_UNSPECIFIED` is a smell.** The `.proto` here is a byte-for-byte copy of the one in the backend repo (`../backend/proto/agent/v1/agent.proto`) — the authoritative copy. Changing it means: change backend's → copy here → regenerate **both** sides (`make proto` in backend, `grpc_tools.protoc` here) → update Go's `agentclient.eventTypes` map → update `_EVENT_TYPES` here. Go's map is the only place proto enums are translated; `toEvent` turns anything unmapped into `EventUnknown`, and `consume` logs a warning for it. That warning exists to mean *"the other side upgraded and we didn't"* — so sending a **routine** event as UNSPECIFIED destroys its value. The compression events used to do exactly that: every compaction produced an "unknown type" warning on the Go side, drowning the signal that matters. They now have dedicated values (`EVENT_TYPE_COMPACTING` / `_COMPACTED` = 7 / 8, appended so existing numbering never moves — proto3 enums are open, and an old client treats an unrecognized value as unknown rather than misreading it as something else). Both are **progress** events, not terminal ones.
 
 When implementing a stubbed subsystem, follow the milestone intent in `开发路线.md` **as filtered through the two hard constraints above**.
+
+## 并发护栏 (Concurrency guardrail)
+
+`MINI_AGENT_GRPC_MAX_WORKERS`（默认 16）是**同时能跑的任务数上限**，不是线程池大小。三个数的关系是：
+
+```
+任务上限 = settings.grpc_max_workers                   = 16
+线程池   = 任务上限 + REJECT_HEADROOM (4)               = 20
+rpc 上限 = 线程池   + CONTROL_RESERVE (8)               = 28
+```
+
+**为什么线程池必须比任务上限大 —— 这是整个设计的核心。** grpc-python 对同步流式 handler 是「在池里一个线程内把整个生成器消费完」，所以一个在跑的任务从 `RunTask` 一直占着池里的一个线程到流结束。满载时如果没有富余线程，第 17 个任务的 handler **根本跑不起来** —— 它还排在池队列里，于是「检查并发数并拒绝」这个动作永远没机会执行，请求会一直排到 30 分钟超时。**拒绝这个动作本身也要一个线程来执行**：没有富余线程时不是"拒绝得慢一点"，是"永远不拒绝"。症状是用户看到「转圈 → 莫名失败」，而 Agent 这边监控全绿（连 `started` 事件都没发出来过）。
+
+**为什么用 `RESOURCE_EXHAUSTED`。** 它是 gRPC 表示「并发超限」的标准码，grpc-python 自己的 `maximum_concurrent_rpcs` 用的也是它 —— 对面不用为「Agent 自己的并发满了」和「服务端满了」准备两套处理。抢槽点在 `self._tasks.register(task_uid)` **之前**：反过来的话，被拒的任务会在进程内的 `_TaskRegistry` 里留残留，之后用同一个 task_uid 重发会撞上 `ALREADY_EXISTS`，而那个任务其实从没跑过。
+
+**满载时 `/health` 和取消仍然可用 —— 这是一条单独记的不变量。** `Health` / `CancelTask` 和 `RunTask` 共用同一个线程池：**任务上限 == 线程池大小**时（也就是没有富余线程的那种配置），任务把池子占满，它们的 RPC 会排队等一个永远等不到的线程。探活因此超时 → Go 侧报「执行器不可用」→ k8s 探针可能因此重启正在跑任务的 Pod；取消则是用户点了取消、Agent 却没收到（`agentclient` 只给 10s）。现在的配置是 16 个任务上限对 20 个线程，所以控制面永远有 4 个空位；富余线程正是为此存在的。控制面调用都是毫秒级的，几个槽的吞吐远超需要。回归测试：`test_health_still_answers_when_tasks_are_full`、`test_cancel_still_works_when_tasks_are_full`。
+
+**槽的获取/释放配在哪三个点，释放必须幂等。** 获取在 `RunTask` 开头（抢不到就 `abort`）。归还**三处**，各自覆盖不同的路径：
+
+1. `RunTask` 里 `register` 返回 `None` 那条（重复 `task_uid`）—— 这次请求压根没跑起来，但槽已经抢到手了，不还就是白占一个名额，而且再也不会有人还。
+2. `_stream` 里 worker 的 `finally`（**放在 `_offer(q, handle, _SENTINEL, trace_id)` 之前** —— `_offer` 最坏会阻塞 `_PUT_TIMEOUT` 5 秒，不能让一个已经干完活的任务还占着名额）—— 覆盖任务正常跑完和抛异常这两种结局。
+3. `RunTask` 的 `finally`（兜底）—— 覆盖 worker 根本没跑起来（`thread.start()` 失败）或**卡死**（worker 还堵在一次没有取消点也没有超时的调用里，它自己的 `finally` 永远轮不到）的路径。
+
+第 1 处和第 3 处之间那段代码（`register` / `add_callback` / 那条开始日志）以前是**裸的**：它在「拿到槽」之后、「进入主 `try`」之前，抛了的话三个释放点一个都够不着 → 永久少一个名额，没有自愈、没有日志，症状是「跑着跑着就全拒了」。所以那段现在自己包了一层 `try/except BaseException`：异常时先还槽，再原样抛出去。
+
+正常路径下 worker 先释放（2），另外两处是空操作 —— 归还是**幂等**的（`_SlotLease`），不幂等的话第二次归还会把**别的任务**的槽放出来，闸就漏了，症状是"并发数偶尔超过上限"且完全不可复现。回归测试：`test_duplicate_task_uid_returns_the_slot`（第 1 处）、`test_slot_release_is_idempotent`（幂等）、`test_runtask_fallback_releases_slot_when_worker_is_stuck`（第 3 处）。
+
+**`REJECT_HEADROOM` 和 `CONTROL_RESERVE` 是常量，不给独立配置项。** 理由同 backend 侧 `reconcileLockTTL` 的做法：独立可配就意味着有人能配出一个小于任务上限的值，那时富余线程静默失效而且毫无迹象。写成由任务上限推导出来的常量，改上面那个时这里自动跟上。
+
+**已知不做：session 级公平。** 同一个 session 上的任务能抢占全部槽，把其它会话堵死最长 300 秒（`_SESSION_WAIT_TIMEOUT`）。根因是槽只数「执行中的任务」，不区分「排队中的」和「执行中的」—— 排队中的任务已经占了槽却什么也没跑。解法是把任务状态拆成「排队中」和「执行中」两个：排队不占槽，只在开始执行时才抢。这是一块独立的工作，本轮不做。
+
+**已知不做：卡死的任务没有墙钟上限。** agent 侧对一次任务**没有墙钟上限** —— 只有 `IterationBudget` 的 25 轮和单次 LLM 的 120s 超时，理论最坏 25×3×120s ≈ 2.5 小时。若 worker 卡在一次**既没有取消点也没有超时**的调用里，它的 `finally` 永远不执行 → **那个槽永远回不来**。每永久卡死一个就少一个名额，16 个之后 Agent 对所有新任务一律立刻拒绝 —— 快、诚实、有明确原因（`RESOURCE_EXHAUSTED`），但**没有自愈、没有指标**，唯一的恢复手段是重启进程。改进前这种卡死会把线程池榨干、连 `/health` 一起饿死：失败形态是改善的（立刻拒绝 vs 整站饿死），但「永久吃槽」是这道护栏带来的新后果。
+
+**已知不做：兜底归还可能早于 worker 真正结束。** 客户端断开且 `thread.join` 超时时，`RunTask` 的兜底归还先把槽还了，worker 其实还在烧 LLM。极端情况下实际并发会短暂超过上限。之所以选「早还」而不是「不还」，是因为不还就是**永久泄漏** —— 宁可短暂超订，也不要永久少一个名额。
+

@@ -145,9 +145,25 @@ class Settings:
 
     # ---- gRPC surface（mini_agent/grpcserver）----
     grpc_port: int = 50051              # 要和 Go 那边的 AGENT_ADDR 对上
-    # 并发上限。一个任务占**两个**线程：gRPC 的 handler 线程（跑生成器、发事件）
-    # 和它拉起的 worker 线程（跑 run_conversation）。所以这个数是"同时在跑的任务
-    # 数"的上限，不是它的两倍。
+    # 并发上限 = **同时能跑的任务数**（默认 16）。
+    #
+    # 一个任务占**两个**线程：gRPC 的 handler 线程（跑生成器、发事件）和它
+    # 拉起的 worker 线程（跑 run_conversation）。所以这个数是"同时在跑的任务
+    # 数"的上限，不是它的两倍 —— worker 线程不在 gRPC 的线程池里。
+    #
+    # ★ 它**不是**线程池大小。线程池实际是 grpc_max_workers + REJECT_HEADROOM
+    #   （默认 16 + 4 = 20），多的那截是**富余线程**：满载时如果没有富余线程，
+    #   第 17 个任务的 handler 根本跑不起来（它还在池队列里排队），于是"检查
+    #   并发数并立刻拒绝"这个动作永远没机会执行，请求会一直排到 30 分钟超时。
+    #   富余线程还顺带保证满载时 /health 和取消不被饿死（它们和任务共用池子）。
+    #   细节见 grpcserver/server.py 的 REJECT_HEADROOM。
+    #
+    # ★ 它必须是**正数**。0 意味着"一个任务都跑不了"，而那是个**静默**的全拒
+    #   状态：Agent 起来了、/health 是好的、日志里全是"并发任务数已达上限"，
+    #   没有任何地方说"你的上限配成了 0"。改动前这里用的是 _num_env（不校验
+    #   正数），而更早的时候这个值是直接喂给 ThreadPoolExecutor(max_workers=)
+    #   的 —— 0 会 ValueError 启动即崩。**失败模式从"崩"退化成"静默全拒"，
+    #   后者更坏**：崩至少会说一句话。所以读 env 时用 _positive_int_env 挡掉。
     grpc_max_workers: int = 16
 
     # 监听地址。默认只听回环——这个 surface 能跑任意任务、读写工作区、烧 LLM
@@ -333,7 +349,9 @@ def _load_settings() -> Settings:
         delegate_max_turns=_positive_int_env("MINI_AGENT_DELEGATE_MAX_TURNS", 10),
         delegate_max_spawn=max(1, _positive_int_env("MINI_AGENT_DELEGATE_MAX_SPAWN", 4)),
         grpc_port=_num_env("MINI_AGENT_GRPC_PORT", 50051, int),
-        grpc_max_workers=_num_env("MINI_AGENT_GRPC_MAX_WORKERS", 16, int),
+        # ★ 必须是正数：0 = "一个任务都跑不了"，那是个静默的全拒状态。
+        #   详见 Settings.grpc_max_workers 的注释。
+        grpc_max_workers=_positive_int_env("MINI_AGENT_GRPC_MAX_WORKERS", 16),
         grpc_host=os.getenv("MINI_AGENT_GRPC_HOST", "127.0.0.1"),
         grpc_token=os.getenv("MINI_AGENT_GRPC_TOKEN", ""),
     )

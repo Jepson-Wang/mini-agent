@@ -35,6 +35,12 @@ from mini_agent.context.tokens import (
     request_fingerprint,
     truncate_tool_output,
 )
+from mini_agent.delegate import (
+    DELEGATE_TASK_NAME,
+    DELEGATE_TASK_SCHEMA,
+    DELEGATE_TOOLSET,
+    handle_delegate_task,
+)
 from mini_agent.llm import call_llm, is_context_overflow
 from mini_agent.log import get_logger
 from mini_agent.schema import Message, TokenUsage
@@ -61,6 +67,18 @@ CANCELLED_MARKER = "(上一轮任务被取消，未完成)"
 # 预算耗尽、收尾调用仍只返回 tool_calls 且没有文本时的兜底内容。它会落库，
 # 所以下一轮模型也读得到。
 _BUDGET_EXHAUSTED = "(stopped: iteration budget exhausted)"
+
+# 一轮内的工具输出预算用尽时，替代结果的占位文本。
+#
+# ★ 为什么需要它而不是"不记录这个工具的结果"：工具**已经跑过**了（可能有副作用），
+#   它的结果必须照样落进幂等表 —— 落的是这条占位，于是崩溃恢复看到的是"跑过、
+#   结果被省略"，而不是"没跑过"，有副作用的工具不会被重跑。
+# ★ 和运行时的截断标记（"运行时截断：原输出 N 字符…"）刻意用不同文案：
+#   前者是"预算用尽、这一条没拿到额度"，后者是"这一条太长、被截短了"。
+#   模型据此知道该重新单独调用，而不是以为结果只被截短了一点。
+_ROUND_BUDGET_EXHAUSTED_MARKER = (
+    "…[本轮工具输出预算已用尽，该结果已省略；如仍需要请单独重新调用该工具]…"
+)
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are mini-agent, a helpful AI assistant with access to tools.\n"
@@ -198,6 +216,7 @@ class Agent:
         compressor: Optional[Compressor] = None,
         policy: Optional[CompressionPolicy] = None,
         max_tool_output_tokens: Optional[int] = None,
+        max_tool_output_round_tokens: Optional[int] = None,
     ):
         # db 是**必需**依赖，不再允许 None。会话历史的唯一真相在库里，没有 db
         # 就没有历史可言；而 sessions 表里的 parent_session_id/depth 说明连将来的
@@ -219,9 +238,14 @@ class Agent:
         # 单次工具输出的 token 上限（None = 不截断）。独立于 compressor/policy：
         # 压缩永远不压"最新一轮"（模型还没读过刚返回的结果），单次输出本身超预算时
         # 压缩帮不上忙、重试照样 400 —— 所以这是压缩关掉也要在的安全网。
-        # ★ 已知限制：只限**单次调用**。一轮里多个 tool_call 的总量不在此处管，
-        #   剩余风险由 400 被动兜底 + 旧工具输出裁剪承担。
         self.max_tool_output_tokens = max_tool_output_tokens
+
+        # ★ 一轮内**所有** tool_call 输出的合计上限（None = 不设总闸）。
+        #   单次上限管"一个工具返回多少"，这个管"一轮返回多少"。模型一轮并行要
+        #   10 个文件时，每个都在单次上限内，合计却能顶满整个窗口 —— 而"最新
+        #   一轮永远不压缩"是硬规则，压缩救不了它、400 兜底也压不动，只能靠它。
+        #   按**调用顺序贪心**分配：先到先得（见 _execute_tool_calls 的说明）。
+        self.max_tool_output_round_tokens = max_tool_output_round_tokens
 
         if toolset:
             # 显式、幂等地做一次工具发现：一个"带工具的 agent"就该保证工具已注册。
@@ -321,7 +345,20 @@ class Agent:
         """本轮要暴露给模型的工具列表。无 toolset → None（等价 M0，不带工具）。"""
         if not self.toolset:
             return None
-        return registry.get_definitions(toolset=self.toolset) or None
+        defs = registry.get_definitions(toolset=self.toolset) or []
+        # ★ delegate_task 不在注册表里（它要读 agent 的内部状态），但它的 schema
+        #   必须出现在这里 —— 模型看不见的工具就等于不存在。
+        #   它跟着 "delegate" 这个 toolset 走：toolset 里没有它 → 不暴露 → 模型
+        #   看不见，也就不会去调（硬调的话在执行处会被明确拒绝）。
+        if DELEGATE_TOOLSET in self.toolset:
+            defs = defs + [DELEGATE_TASK_SCHEMA]
+        if not defs:
+            return None
+        # ★ 顺序必须稳定：tools 是请求前缀的一部分，顺序一变前缀缓存全失效
+        #   （registry 那边也是按名字排的）。这里按名字再排一次，让"注册表工具 +
+        #   委派工具"整体仍然有序。
+        defs.sort(key=lambda d: d["function"]["name"])
+        return defs
 
     def _call_model(self, turn: _Turn, tools: Optional[list[dict]]) -> Message:
         """拼上 system、发一次调用、解析回内部 Message，并把 usage 挂上去。
@@ -624,28 +661,48 @@ class Agent:
         但取消点若放在 dispatch 之后、record 之前，就等于"工具跑了、结果扔了"——
         对有副作用的工具，下次 recover 只能从幂等表捞，捞不到就得重跑。放前面则
         这个工具压根没启动过，没有任何东西需要善后。
+
+        ★ 一轮的工具输出**总量**由 round_used 这个局部变量管（见 _fit_tool_output）。
+          它只活在这一轮的调用栈里，不跨轮、不落库。
         """
+        round_used = 0
         for idx, tc in enumerate(assistant.tool_calls):
             self._check_cancelled(turn)
             self._emit(turn, "tool_call", json.dumps(
                 {"id": tc.id, "name": tc.name, "arguments": tc.arguments},
                 ensure_ascii=False,
             ))
-            result = registry.dispatch(tc.name, tc.arguments)
+            # ★ 本轮还剩多少额度，**在 dispatch 之前**告诉工具。
+            #   工具知道自己的输出形状（read_file 知道自己的结果是个 JSON），能自己
+            #   把结果收进额度里；运行时事后截断做不到 —— 截了就是半个 JSON，而且
+            #   工具已经对模型承诺过"这就是全部"（has_more=false），模型收到的是
+            #   自相矛盾的信号，会去翻不存在的页。
+            #   只有声明了 budget_aware 的工具会收到（见 registry.dispatch）。
+            budget_tokens = None
+            if self.max_tool_output_round_tokens is not None:
+                budget_tokens = max(
+                    0, self.max_tool_output_round_tokens - round_used
+                )
+            # ★ delegate_task 是**状态工具**：它要读父会话的 depth、要在库里建子
+            #   会话、要拿父的 toolset 求交集 —— registry 的普通 handler 拿不到
+            #   这些，所以在 loop 里拦截，不走注册表。
+            #   ★ 拦截之后**照样**走下面那条路（_fit_tool_output → record_executed_key
+            #   → 写 tool 消息）：子代理可能有副作用（写了文件），崩溃恢复必须能
+            #   从幂等表补回"跑过、结果是什么"，否则会重跑。
+            if tc.name == DELEGATE_TASK_NAME:
+                result = handle_delegate_task(
+                    self,
+                    parent_session_id=turn.session_id,
+                    args=tc.arguments,
+                    cancel_check=turn.cancel_check,
+                )
+            else:
+                result = registry.dispatch(tc.name, tc.arguments, budget_tokens=budget_tokens)
             # ★ 截断必须在 record_executed_key **之前**：幂等表里的 result 和
             #   transcript 里的 tool 消息得是同一份。崩在两次写之间时 recover 从幂等
             #   表补回的就是模型本来会看到的那份；若先记全文再截断，补回来的是未截断
             #   全文，同一次调用就有两种答案（还可能一补回来就把上下文撑爆）。
-            if self.max_tool_output_tokens is not None:
-                truncated = truncate_tool_output(result, self.max_tool_output_tokens)
-                if truncated is not result:
-                    # 只记长度和工具名，不记内容（可能含文件/网页里的敏感信息）
-                    logger.info(
-                        "工具输出超限已截断 tool=%s 原长=%d字符/约%dtoken 截后=%d字符 上限=%dtoken",
-                        tc.name, len(result), estimate_text(result),
-                        len(truncated), self.max_tool_output_tokens,
-                    )
-                    result = truncated
+            result, round_used = self._fit_tool_output(tc.name, result, round_used)
             is_first, canonical = self.db.record_executed_key(
                 turn.session_id, assistant_seq, idx, tc.id, {"content": result}
             )
@@ -671,6 +728,82 @@ class Agent:
                 {"id": tc.id, "name": tc.name, "content": result},
                 ensure_ascii=False,
             ))
+
+    def _fit_tool_output(
+        self, tool_name: str, result: str, round_used: int
+    ) -> tuple[str, int]:
+        """把一个工具输出压到本轮允许的额度内，返回 (压后的文本, 本轮累计用量)。
+
+        两道闸，取**更严**的那道：
+          - 单次上限 max_tool_output_tokens：管"一个工具返回多少"；
+          - 轮次总闸 max_tool_output_round_tokens：管"这一轮返回多少"。
+
+        ★ 为什么需要轮次总闸。 模型一轮并行要 10 个文件时，每个都在单次上限内，
+          合计却能顶满整个窗口。而"最新一轮永远不压缩"是硬规则（模型还没读过的
+          工具结果不能被总结掉），所以压缩救不了它 —— 400 兜底强制压缩时
+          select_boundary 也会把边界钳到最后一条合法消息，最新一轮照旧留在尾部。
+          真正能兜住它的只有这里：**在它进上下文之前**就把总量按住。
+
+        ★ 为什么是贪心（先到先得），而不是按比例分摊。 按比例需要先跑完全部工具
+          才知道各自多大，而"每个工具执行完立刻写幂等表 + tool 消息"的顺序是
+          崩溃安全的前提（崩在两次写之间，recover 能从幂等表补回真结果、不重跑
+          有副作用的工具）。要按比例就得先把所有工具跑一遍再统一写 —— 那一刻
+          崩溃就等于全部重跑。贪心是唯一与既有写入顺序兼容的分配方式；先发起的
+          工具调用通常也更重要，这个优先级说得通。
+
+        ★ 预算耗尽时返回占位而不是原文。 工具**已经跑过**了（可能有副作用），
+          它的结果必须照样落进幂等表 —— 落的是占位，于是崩溃恢复看到的是"跑过、
+          结果被省略"，而不是"没跑过"，有副作用的工具不会被重跑。
+          ★ 这条占位本身约 30 token，**不计入 round_used** —— 它是"本轮到此为止"
+            的信号而不是内容。transcript 因此会比额度多约 30 token，可接受。
+
+        ★ 这里的截断是**最后兜底**。 声明了 budget_aware 的工具（read_file）在
+          dispatch 时就拿到了本轮剩余额度，会自己把结果收进额度里，正常路径下
+          根本走不到这里。走到这里说明：工具没声明 budget_aware（不知道额度），
+          或者额度小到连最小的一页都装不下 —— 这时截断是必要的止血。
+          截断标记按 reason 区分两种原因（见 truncate_tool_output）：模型据此
+          判断"是该换个工具，还是下一轮再来一次"。
+
+        ★ 两个上限都没配 → 原样返回，行为与加这两个闸之前逐字节一致。
+
+        确定性：结果只由 (result, cap) 决定；cap 只由本轮前序工具的结果决定，
+        而那也是确定性的。重放路径（幂等表命中）直接采用表里的权威结果，不重新
+        截断 —— 幂等表与 transcript 永远逐字节相等。
+        """
+        per_call = self.max_tool_output_tokens
+        round_cap = self.max_tool_output_round_tokens
+        if per_call is None and round_cap is None:
+            return result, round_used
+
+        cap: int
+        reason: str
+        if round_cap is None:
+            cap, reason = per_call, "per_call"
+        else:
+            remaining = max(0, round_cap - round_used)
+            if remaining <= 0:
+                # 本轮额度已经用完：这个工具不再有额度，但它的结果照样要落库。
+                logger.info(
+                    "本轮工具输出预算已用尽，结果以占位替代 tool=%s 预算=%d",
+                    tool_name, round_cap,
+                )
+                return _ROUND_BUDGET_EXHAUSTED_MARKER, round_used
+            if per_call is None or remaining < per_call:
+                cap, reason = remaining, "round"
+            else:
+                cap, reason = per_call, "per_call"
+
+        used = estimate_text(result)
+        if used <= cap:
+            return result, round_used + used
+
+        truncated = truncate_tool_output(result, cap, reason=reason)
+        # 只记长度和工具名，不记内容（可能含文件/网页里的敏感信息）
+        logger.info(
+            "工具输出超限已截断 tool=%s 原长=%d字符/约%dtoken 截后=%d字符 上限=%dtoken 原因=%s",
+            tool_name, len(result), used, len(truncated), cap, reason,
+        )
+        return truncated, round_used + estimate_text(truncated)
 
     # ---------- 主循环 ----------
 

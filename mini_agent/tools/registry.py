@@ -125,10 +125,10 @@ def discover_builtin_tools(path_lib: Optional[Path] = None) -> List[str]:
 class ToolEntry:
 
     __slots__ = ("name","toolset","schema",
-                 "handler","check_fn","is_async","description")
+                 "handler","check_fn","is_async","description","budget_aware")
 
     def __init__(self,name,toolset,schema,handler,description
-                 ,check_fn,is_async):
+                 ,check_fn,is_async,budget_aware=False):
         self.name = name
         self.toolset = toolset
         self.schema = schema
@@ -136,6 +136,11 @@ class ToolEntry:
         self.description = description
         self.check_fn = check_fn
         self.is_async = is_async
+        # ★ 这个工具愿不愿意接收"本轮还剩多少额度"（见 dispatch 的 budget_tokens）。
+        #   默认 False —— 不声明就收不到,这是刻意的:注入一个 handler 不认识的
+        #   参数会让 sig.bind 抛 TypeError,工具**根本不会跑**(变成
+        #   "Invalid arguments"),那比不给额度糟糕得多。
+        self.budget_aware = budget_aware
 
 class ToolRegistry:
 
@@ -198,6 +203,7 @@ class ToolRegistry:
             check_fn:Callable = None,
             is_async:bool = False,
             description:str = "",
+            budget_aware:bool = False,
                  ):
         with self._lock:
             existing = self._tools.get(name)
@@ -217,10 +223,18 @@ class ToolRegistry:
                 is_async=is_async,
                 description=description or schema.get("description",""),
                 handler = handler,
-                check_fn = check_fn
+                check_fn = check_fn,
+                budget_aware = budget_aware
             )
 
-    def dispatch(self, name: str, args: Optional[dict] = None, **kwargs) -> str:
+    def dispatch(
+        self,
+        name: str,
+        args: Optional[dict] = None,
+        *,
+        budget_tokens: Optional[int] = None,
+        **kwargs,
+    ) -> str:
         """执行一次工具调用。**永远返回字符串、绝不抛异常** —— 健壮性契约的硬核。
 
         「是不是 JSON」要说清楚，别让将来读代码的人误用：
@@ -245,6 +259,12 @@ class ToolRegistry:
         取参 + 校验，还没法用 inspect 自动生成 schema。
 
         kwargs 是 loop 注入的额外上下文（如 session_id），和 args 合并后一起传。
+
+        budget_tokens 是**本轮工具输出还剩多少额度**，只传给声明了
+        budget_aware 的工具（见 ToolEntry.budget_aware）。read_file 用它来决定
+        这一页读多少 —— 工具知道自己的输出形状，能自己把结果收进额度里；
+        运行时事后截断做不到这件事（截了就是半个 JSON，而且工具已经对模型
+        承诺过"这就是全部"）。
         """
         entry = self.get_entry(name)
         if entry is None:
@@ -264,13 +284,27 @@ class ToolRegistry:
         # kwargs 是 loop 注入的可信上下文（如 session_id），args 是模型发来的不可信
         # 参数。两者撞名时**绝不静默覆盖** —— 否则模型只要发一个同名 session_id 就能
         # 顶掉运行时注入的真值，是一类安全隐患。撞了就明确报错，让它当场暴露。
+        #
+        # ★ "_budget_tokens" 也算运行时注入的名字：模型不能自带它来骗工具"你还有
+        #   这么多额度"。它不在 kwargs 里（走的是 budget_tokens 关键字参数），所以
+        #   要单独查一遍。
         collisions = set(args) & set(kwargs)
+        if "_budget_tokens" in args:
+            collisions.add("_budget_tokens")
         if collisions:
             return _error(
                 f"Argument name conflict for {name}: {sorted(collisions)} "
                 "由运行时注入，模型不能提供同名参数"
             )
         call_args: dict[str, Any] = {**args, **kwargs}
+
+        # ★ 预算注入：只有**声明了 budget_aware** 的工具才收得到。
+        #   不声明就注入会让 handler 的 signature.bind 抛 TypeError（多了个不认识的
+        #   参数）→ 工具**根本不会跑**，返回 "Invalid arguments"。那比不给额度糟得多：
+        #   工具没跑 = 副作用没发生，而模型以为跑过了。
+        #   注入的名字带下划线前缀（_budget_tokens），和模型能提供的参数名区分开。
+        if budget_tokens is not None and entry.budget_aware:
+            call_args["_budget_tokens"] = budget_tokens
 
         # 先做参数绑定校验，再执行。这样「模型把参数名写错了」和「工具内部炸了」
         # 是两类不同的错误，给模型两种不同的提示：前者它改个参数名就能自救，

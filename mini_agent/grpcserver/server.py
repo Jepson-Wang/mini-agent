@@ -80,6 +80,40 @@ _SESSION_WAIT_TIMEOUT = 300.0
 # 优雅关闭时留给在途请求的时间。
 _GRACE_PERIOD = 15.0
 
+# ★ 并发护栏的三个数：
+#
+#     任务上限 = settings.grpc_max_workers            同时能跑的任务数
+#     线程池   = 任务上限 + REJECT_HEADROOM
+#     rpc 上限 = 线程池   + CONTROL_RESERVE
+#
+# 为什么线程池必须比任务上限大（这就是 REJECT_HEADROOM 存在的全部理由）：
+#
+#   grpc-python 对同步流式 handler 是「在池里一个线程内把整个生成器消费完」，
+#   所以一个在跑的任务从 RunTask 一直占着池里的一个线程到流结束。满载时如果
+#   没有富余线程，第 N+1 个任务的 handler **根本跑不起来** —— 它还排在池队列
+#   里，于是「检查并发数并拒绝」这个动作永远没机会执行，请求会一直排到
+#   30 分钟超时。富余线程的作用就是让 handler 有机会**立刻**检查并拒绝。
+#
+#   反过来说：拒绝这个动作本身也要一个线程来执行。没有富余线程时，"拒绝"
+#   根本不可能发生 —— 这不是"拒绝得慢一点"，是"永远不拒绝"。
+#
+# 富余线程同时解决控制面饿死：Health / CancelTask 和 RunTask 共用同一个池，
+#   任务占满线程时它们的 RPC 会排队等一个永远等不到的线程 —— 探活因此超时
+#   （k8s 可能因此重启正在跑任务的 Pod），取消也发不出去（用户点了取消，
+#   Agent 却没收到）。控制面调用都是毫秒级的，几个槽的吞吐远超需要。
+#
+# ★ 这两个数是**常量**，不给独立配置项。理由同 backend 侧 reconcileLockTTL
+#   的做法：独立可配就意味着有人能配出一个小于任务上限的值，那时富余线程
+#   静默失效而且毫无迹象 —— 症状是"并发护栏偶发不生效"，查起来极难。
+#   写成由任务上限推导出来的常量，改上面那个时这里自动跟上。
+REJECT_HEADROOM = 4
+# 控制面余量：留给 Health / CancelTask 这类一元调用。
+#
+# 它不参与"任务能跑几个"的计算 —— 任务能跑几个由并发槽说了算。它管的是
+# 「任务全占满时，控制面还有没有线程可用」。这个数只影响 rpc 上限，不影响
+# 线程池大小。
+CONTROL_RESERVE = 8
+
 # 共享密钥放在哪个 metadata 键里。gRPC 会把 key 统一小写，这里就按小写写死，
 # 免得两侧一个写 X-Agent-Token 一个写 x-agent-token 而对不上。
 # 对应 Go 那侧 agentclient 的 agentTokenMetadataKey。
@@ -124,12 +158,17 @@ _EVENT_TYPES = {
     "tool_result": agent_pb2.EVENT_TYPE_TOOL_RESULT,
     "finished": agent_pb2.EVENT_TYPE_FINISHED,
     "error": agent_pb2.EVENT_TYPE_ERROR,
-    # 压缩进度。proto 里还没有专门的枚举（加枚举要重新生成 gen/、Go 侧同步处理，
-    # 是跨仓库的改动），先显式按 UNSPECIFIED 发出，Go 那侧照样拿得到 payload 文本。
-    # ★ 显式登记意味着 _event 里"未登记类型"那条告警**不会**再响 —— 这是刻意的：
-    #   每次压缩都打一条告警会淹没真正的"忘了对齐"信号。等 proto 加了枚举再改映射。
-    "compacting": agent_pb2.EVENT_TYPE_UNSPECIFIED,
-    "compacted": agent_pb2.EVENT_TYPE_UNSPECIFIED,
+    # 压缩进度。proto 里已有专门的枚举（EVENT_TYPE_COMPACTING / _COMPACTED），
+    # Go 那侧也认得 —— 不再按 UNSPECIFIED 发。
+    # ★ 为什么现在能改了：以前发 UNSPECIFIED，Go 那侧每次压缩都会收到一条
+    #   "未知类型的事件"告警。而那条告警的意义是"对面升级了、我们没跟上"——
+    #   拿它报"对面没跟上"的日常事件，信号就被稀释了：真漏了某个新事件时，
+    #   这条告警已经淹没在压缩告警里。
+    # ★ 两边必须同时升级。 Go 侧还没认这两个枚举时，它们会落进 toEvent 的
+    #   EventUnknown 分支（照样往下发、只多一条 Warn）—— 不会错认成别的类型，
+    #   因为 proto3 的枚举是开放的、老客户端遇到不认识的值只当 unknown。
+    "compacting": agent_pb2.EVENT_TYPE_COMPACTING,
+    "compacted": agent_pb2.EVENT_TYPE_COMPACTED,
 }
 
 # 队列里的"没有更多事件了"标记。用独一无二的哨兵对象，不用 None ——
@@ -297,6 +336,70 @@ class _SessionLocks:
             self._drop(session_id)
 
 
+class _TaskSlots:
+    """同时能跑的任务数的闸。满了**立刻**拒绝，不排队。
+
+    为什么不能排队：排队正是这道闸要修的那个坑。队列在 gRPC 的线程池里，
+    handler 轮不到，"拒绝"这个动作也就没机会执行 —— 对面只能等 30 分钟
+    超时。排队看起来"不丢请求"，实际上只是把"立刻告诉对面失败"推迟成
+    "对面自己超时"，而且那期间还占着一个在途 RPC。
+
+    为什么用锁：acquire 必须是原子的。两个线程同时看到"还有一个空位"然后
+    都放行，任务数就超了 —— 而超限恰恰是这道闸要防的那件事。读-改-写之间
+    一旦有缝，闸就成了摆设。
+
+    注意它数的是「正在跑的任务」，不是「在途的 RPC」。Health / CancelTask
+    这类一元调用不占槽，所以任务跑满时探活和取消照样能进来。
+    """
+
+    def __init__(self, limit: int):
+        self._limit = limit
+        self._lock = threading.Lock()
+        self._used = 0
+
+    def acquire(self) -> bool:
+        """抢一个槽。满了返回 False —— **不排队**（见上面的说明）。"""
+        with self._lock:
+            if self._used >= self._limit:
+                return False
+            self._used += 1
+            return True
+
+    def release(self) -> None:
+        """归还一个槽。归还次数多于占用次数时不会把计数带成负数。"""
+        with self._lock:
+            if self._used > 0:
+                self._used -= 1
+
+
+class _SlotLease:
+    """一次槽占用的凭证。归还是**幂等**的 —— 第二次归还是空操作。
+
+    为什么需要幂等：同一个任务的槽在**三处**归还 —— 登记失败那条
+    （RunTask 里 register 返回 None 时）、worker 正常收尾时一次、RunTask 的
+    finally 里兜底一次（覆盖 thread.start() 失败、客户端跑路、worker 卡死
+    这些 worker 自己还不了槽的路径）。正常路径上 worker 先跑，后两处必须
+    是空操作。
+
+    不幂等的话，那第二次归还会把**别的任务**的槽放出来 —— 闸就漏了，而且
+    症状是"并发数偶尔超过上限"，完全不可复现。所以幂等不是洁癖，是防漏。
+    """
+
+    __slots__ = ("_slots", "_lock", "_released")
+
+    def __init__(self, slots: _TaskSlots):
+        self._slots = slots
+        self._lock = threading.Lock()
+        self._released = False
+
+    def release(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+        self._slots.release()
+
+
 class _TokenAuthInterceptor(grpc.ServerInterceptor):
     """服务间鉴权：没带对 x-agent-token 的调用一律 UNAUTHENTICATED。
 
@@ -391,10 +494,15 @@ def _bind_target(host: str, port: int) -> str:
 class AgentServicer(agent_pb2_grpc.AgentServiceServicer):
     """AgentService 的实现。一个实例服务所有请求，内部无 per-session 状态。"""
 
-    def __init__(self, agent: Agent):
+    def __init__(
+        self, agent: Agent, max_concurrent_tasks: int = settings.grpc_max_workers
+    ):
         self._agent = agent
         self._tasks = _TaskRegistry()
         self._sessions = _SessionLocks()
+        # 并发闸：同时能跑的任务数上限。满了立刻拒绝，不排队（见 _TaskSlots）。
+        # 默认值取现有配置，测试可以传一个很小的数字自建 servicer。
+        self._slots = _TaskSlots(max_concurrent_tasks)
 
     # ---------- Health ----------
 
@@ -435,32 +543,72 @@ class AgentServicer(agent_pb2_grpc.AgentServiceServicer):
         if not request.session_id:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "session_id 不能为空")
 
-        handle = self._tasks.register(task_uid)
-        if handle is None:
-            context.abort(
-                grpc.StatusCode.ALREADY_EXISTS,
-                f"任务 {task_uid} 已在运行中，拒绝重复发起",
+        # ★ 先抢并发槽，再登记任务。顺序反了的话，被拒的任务会在
+        #   _TaskRegistry 里留下一条残留 —— 之后用同一个 task_uid 重发会撞上
+        #   ALREADY_EXISTS，而那个任务其实从没跑过。对面会以为"这个任务已经
+        #   在跑了"，可实际上它连 started 事件都没发出来过。
+        if not self._slots.acquire():
+            # RESOURCE_EXHAUSTED 是 gRPC 表示"并发超限"的标准码，
+            # grpc-python 自己的 maximum_concurrent_rpcs 用的也是它 ——
+            # 对面不用为"Agent 自己的并发满了"和"服务端满了"准备两套处理。
+            logger.warning(
+                "并发任务数已达上限，拒绝新任务 task=%s trace=%s",
+                task_uid, trace_id,
             )
+            context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "并发任务数已达上限")
+        # 槽的凭证：归还幂等，所以三个释放点（登记失败、worker 收尾、本函数
+        # 的 finally 兜底）不会互相把别人的槽放出来。
+        lease = _SlotLease(self._slots)
 
-        # 客户端断开 / 超时 / 主动 cancel 时，gRPC 会回调这里 —— 顺手把取消位
-        # 置上，让 worker 别再对着一条没人收的流干活。
-        context.add_callback(handle.cancel.set)
-
-        logger.info(
-            "RunTask 开始 task=%s session=%s trace=%s input=%r",
-            task_uid, request.session_id, trace_id, _truncate(request.input, 80),
-        )
+        # ★ 「拿到槽」和「进入主 try」之间还有几句会抛异常的代码。以前它们在
+        #   try 之外：register / add_callback 抛了的话，下面**两个**释放点
+        #   （worker 收尾、RunTask 兜底）都够不着 → 这个名额就永久少一个，
+        #   没有自愈、没有日志，症状是「跑着跑着就全拒了」。
+        #   所以这一段自己包一层：异常时先还槽，再原样抛出去。
         try:
-            yield from self._stream(request, handle, trace_id)
+            handle = self._tasks.register(task_uid)
+            if handle is None:
+                # 登记失败（重复 task_uid）：槽也得还回去，理由同上。
+                # ★ 这里不写 lease.release()：abort 是靠抛异常中止的，
+                #   写两处的话「哪条路径漏了」很难看出来 —— 统一由下面的
+                #   except 兜住，重复 uid 那条路也就自然覆盖了。
+                context.abort(
+                    grpc.StatusCode.ALREADY_EXISTS,
+                    f"任务 {task_uid} 已在运行中，拒绝重复发起",
+                )
+            # 客户端断开 / 超时 / 主动 cancel 时，gRPC 会回调这里 —— 顺手把取消位
+            # 置上，让 worker 别再对着一条没人收的流干活。
+            context.add_callback(handle.cancel.set)
+
+            logger.info(
+                "RunTask 开始 task=%s session=%s trace=%s input=%r",
+                task_uid, request.session_id, trace_id, _truncate(request.input, 80),
+            )
+        except BaseException:
+            # BaseException 而不是 Exception：GeneratorExit / KeyboardInterrupt
+            # 同样意味着「不会再有人还这个槽」，一样要还。
+            #
+            # ★ 走到这里的 handle 要么是 None（重复 uid，abort 抛的），要么
+            #   根本没被赋上（register 抛的）—— 所以下面那个主 try/finally
+            #   **根本不会执行**，handle 的解引用不会炸。
+            lease.release()
+            raise
+
+        try:
+            yield from self._stream(request, handle, trace_id, lease)
         finally:
             # 无论正常收尾、客户端跑路（GeneratorExit）还是异常，都要摘牌，
             # 否则这个 task_uid 会永远占着注册表、再也发不起来。
             handle.cancel.set()
             self._tasks.unregister(task_uid)
+            # 兜底归还并发槽。正常路径上 worker 已经归还过了，这里是空操作
+            # （归还幂等，见 _SlotLease）；worker 根本没跑起来的路径
+            # （thread.start() 失败、生成器被立刻关掉）靠这里兜住。
+            lease.release()
             logger.info("RunTask 结束 task=%s trace=%s", task_uid, trace_id)
 
     def _stream(
-        self, request, handle: _TaskHandle, trace_id: str
+        self, request, handle: _TaskHandle, trace_id: str, lease: _SlotLease
     ) -> Iterator[agent_pb2.TaskEvent]:
         """把 worker 推进队列的事件拉出来变成流。见文件头的线程模型图。"""
         task_uid = handle.task_uid
@@ -536,6 +684,12 @@ class AgentServicer(agent_pb2_grpc.AgentServiceServicer):
                 logger.exception("任务异常 task=%s trace=%s", task_uid, trace_id)
                 _offer(q, handle, ("error", f"{type(e).__name__}: {e}"), trace_id)
             finally:
+                # ★ 先归还并发槽，再投哨兵。
+                #   _offer 最坏会阻塞 _PUT_TIMEOUT（5 秒）—— 让一个已经干完活
+                #   的任务在这段时间里还占着"能跑的任务"的名额，是纯粹的浪费：
+                #   那 5 秒里它什么也没在跑，却挡着别人开始。
+                #   归还幂等，所以 RunTask 的 finally 里那次是空操作。
+                lease.release()
                 # 哨兵也可能投不进去（消费侧已经走了），所以消费侧不能只靠它，
                 # 还得会自己发现线程死了 —— 见下面的 is_alive 分支。
                 _offer(q, handle, _SENTINEL, trace_id)
@@ -675,6 +829,20 @@ def _drain(q: queue.Queue, task_uid: str, seq) -> Iterator[agent_pb2.TaskEvent]:
 # ---------- 启动 ----------
 
 
+def _pool_sizes(max_workers: int) -> tuple[int, int]:
+    """算出 (线程池大小, maximum_concurrent_rpcs)。
+
+    两个数都由任务上限推导，不是各自拍脑袋定的 —— 理由见 REJECT_HEADROOM
+    的注释。放在一个函数里是因为这两处必须一起变：池子小了富余线程就没了，
+    而"池子小了"这件事没有任何症状，只表现为"并发超限偶尔不生效"。
+
+    ★ 测试也走这个函数。测试自建 server 时如果自己算一遍池子大小，
+      生产代码改了池子的算法而测试没改，测试就会替生产把 bug 盖住。
+    """
+    pool = max_workers + REJECT_HEADROOM
+    return pool, pool + CONTROL_RESERVE
+
+
 def serve(
     port: Optional[int] = None,
     max_workers: Optional[int] = None,
@@ -724,13 +892,22 @@ def serve(
         toolset=DEFAULT_TOOLSET,
         max_turns=settings.max_turns,
         max_tool_output_tokens=settings.tool_output_max_tokens,
+        max_tool_output_round_tokens=settings.tool_output_round_max_tokens,
         **build_compression(db),
     )
-    servicer = AgentServicer(agent)
+    servicer = AgentServicer(agent, max_concurrent_tasks=max_workers)
 
+    pool_size, rpc_limit = _pool_sizes(max_workers)
     server = grpc.server(
-        futures.ThreadPoolExecutor(max_workers=max_workers),
+        futures.ThreadPoolExecutor(max_workers=pool_size),
         interceptors=[_TokenAuthInterceptor(token)] if token else [],
+        # ★ 在途 RPC 的硬上限。达到上限时 grpc 的核心直接拒掉新来的 RPC
+        #   （RESOURCE_EXHAUSTED），**不占任何线程** —— 这一点很关键：
+        #   靠线程池排队拒的请求会占着一个在途名额排队，而被核心直接拒掉的
+        #   连排队都不排。
+        #   它数的是**所有**在途 RPC（含排队中的，也含 Health / CancelTask），
+        #   所以要比任务上限大出富余线程和控制面余量，见 _pool_sizes。
+        maximum_concurrent_rpcs=rpc_limit,
     )
     agent_pb2_grpc.add_AgentServiceServicer_to_server(servicer, server)
 
@@ -741,9 +918,16 @@ def serve(
 
     server.start()
     # 只说鉴权开没开，不打密钥、也不打它的长度或指纹。
+    #
+    # ★ 三个数都要打出来：任务上限、线程池大小、rpc 上限。排查并发问题时
+    #   得能一眼看出"池子多大、闸门多大"，否则看到一个"并发超限"只能猜。
+    #   尤其池大小不是任务上限 —— 池比任务上限大出来的那截正是富余线程，
+    #   打 workers=%d 会让人以为池子就是闸门。
     logger.info(
-        "gRPC server 已启动 host=%s port=%d workers=%d auth=%s model=%s version=%s",
-        host, port, max_workers, "on" if token else "off", settings.model, VERSION,
+        "gRPC server 已启动 host=%s port=%d task_limit=%d pool=%d rpc_limit=%d "
+        "auth=%s model=%s version=%s",
+        host, port, max_workers, pool_size, rpc_limit,
+        "on" if token else "off", settings.model, VERSION,
     )
     if not token:
         logger.warning(

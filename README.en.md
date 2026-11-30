@@ -32,9 +32,11 @@ It is not a ready-to-use product. If you want an agent to use, look at Hermes or
 | **ReAct tool loop** | When the model returns `tool_calls`, they are executed and the results fed back, until it answers in plain text. `IterationBudget` caps the number of turns; when it runs out, one final request without tools forces a text answer instead of looping forever. |
 | **Crash recovery, exactly-once tools** | Every message is written to SQLite (WAL) immediately. The idempotency record is committed before the tool result, so if the process dies between the two writes, `--resume` restores the real result from the idempotency table — side-effecting tools are **never re-run**. |
 | **Automatic context compaction** | The size of the next request is computed as "last request's usage as an anchor + an estimate of what was added". Past a threshold, the middle of the history is rolled into a summary checkpoint. Failures degrade gracefully; if the provider rejects a request as too long, one compaction is forced and the call retried. |
-| **Tool system** | Tools self-register on import and are sorted by name (so DeepSeek's prefix cache can hit). `dispatch()` never raises; errors come back as JSON. Built-ins: sandboxed file read/write, `web_search`, and `web_fetch` with SSRF protection. |
+| **Tool system** | Tools self-register on import and are sorted by name (so DeepSeek's prefix cache can hit). `dispatch()` never raises; errors come back as JSON. Built-ins: sandboxed file read/write (`read_file` pages through large files), `web_search`, and `web_fetch` with SSRF protection. |
 | **Two equal surfaces** | A CLI REPL, and a server-streaming gRPC API (`RunTask`) for a Go backend, with progress events and task cancellation. |
 | **Secure by default** | The file-tool sandbox root is kept apart from the repo, so the model cannot read `.env`. gRPC binds to loopback by default and refuses to start on any other address without a valid token. Secret fields never enter `repr()`. |
+| **Bounded context** | A single tool result is capped, and so is the **total** of all tool results in one turn; `read_file` pages so the rest of a file is still reachable. Neither relies on compaction to stay inside the window — compaction never touches the turn the model has not read yet. |
+| **Subagent delegation** | `delegate_task` spawns a **fresh** child agent to do the work and hands the parent only its summary. The child is fully **isolated** (own session, own budget, a subset of the parent's tools, no further delegation), so a wide exploration never blows up the parent's context. |
 
 ## Architecture
 
@@ -64,7 +66,8 @@ loop:
     need to compact? → compact first
     call the model (rejected as too long → force one compaction, retry once only if the view changed)
     got tool_calls?
-        yes → run each: truncate oversized output → write idempotency row → write tool message → loop
+        yes → run each: inject the round's remaining allowance (the tool shrinks its own output)
+              → truncate oversized output as a backstop → write idempotency row → write tool message → loop
         no  → plain-text answer, turn ends
 ```
 
@@ -119,7 +122,12 @@ Everything is configured through environment variables (or `.env`); defaults liv
 | `MINI_AGENT_COMPRESSION` | on | `0` / `false` / `no` / `off` disables compaction |
 | `MINI_AGENT_CONTEXT_WINDOW` | `128000` | A **budget** window (deliberately below the model limit) that decides when compaction starts |
 | `MINI_AGENT_COMPRESS_TRIGGER_RATIO` | `0.5` | Compact once a request reaches `ratio × window` |
-| `MINI_AGENT_TOOL_OUTPUT_MAX_TOKENS` | `window // 10` | Per-call tool output cap; longer output is truncated |
+| `MINI_AGENT_TOOL_OUTPUT_MAX_TOKENS` | `window // 10` | Per-call tool output cap; longer output is truncated (a runtime backstop — a tool that can shrink its own output never reaches it) |
+| `MINI_AGENT_TOOL_OUTPUT_ROUND_MAX_TOKENS` | `max(window // 4, per-call cap)` | Cap on the **total** tool output of one turn (results are squeezed in call order; once the allowance is gone the rest become a placeholder). Setting it below the per-call cap is legal but prints a stderr warning — the per-call cap then never binds |
+| `MINI_AGENT_FILE_PAGE_MAX_TOKENS` | `window // 12` | One page of `read_file`; bigger files are paged and the model continues with `offset`. **Measured on the final JSON** (escaped size), and capped by the per-call tool output limit and by the round's remaining allowance |
+| `MINI_AGENT_COMPACTION_KEEP_CHECKPOINTS` | `3` | How many compaction checkpoints to keep per session; older ones are reclaimed (checkpoints are derived data and can always be recomputed) |
+| `MINI_AGENT_DELEGATE_MAX_TURNS` | `10` | The **child agent's own** turn limit (independent of the parent's `MAX_TURNS` — delegated work is usually narrower, and a bigger budget is an invoice for unbounded exploration) |
+| `MINI_AGENT_DELEGATE_MAX_SPAWN` | `4` | How many child agents one session tree may spawn in total (recorded on the root session; this is a **cost** control, not a feature switch — to turn delegation off, drop `delegate` from the toolset) |
 | `MINI_AGENT_GRPC_HOST` | `127.0.0.1` | A non-loopback address **requires** a token |
 | `MINI_AGENT_GRPC_PORT` | `50051` | Must match the Go side's `AGENT_ADDR` |
 | `MINI_AGENT_GRPC_MAX_WORKERS` | `16` | Concurrency limit (each task uses two threads) |
@@ -144,6 +152,8 @@ These are the decisions most worth discussing. The full reasoning — including 
 
 - **Concurrency safety.** The gRPC surface is multi-threaded. **Every** access to the SQLite connection, reads included, holds a lock: `check_same_thread=False` only disables the check, it does not make the connection thread-safe. Unguarded concurrent reads once returned rows with `content=None`, silently dropping messages.
 
+- **Delegation is about isolation, not about extra hands.** The child runs in its **own session**; the parent's context holds only the delegation call and the final summary, never the child's intermediate reasoning or tool calls. Minimum privilege rests on three gates: the toolset is a **subset of the parent's** (anything the parent lacks is dropped — and the model is told), **no recursion** (the child can neither see `delegate_task` nor pass the depth check), and a **per-tree spawn budget** recorded on the root session and decremented by one atomic `UPDATE ... WHERE`, so concurrent delegations cannot over-spend it.
+
 ## Project layout
 
 ```text
@@ -161,12 +171,13 @@ mini_agent/
 │   ├── model_tools.py    # sync → async bridge
 │   └── builtin/          # file_tools · web_tool · add_tool
 ├── persistence/          # SessionDB (WAL), tables and schema migration
-└── context/              # token accounting, compaction trigger, LLMCompressor
+├── context/              # token accounting, compaction trigger, LLMCompressor
+└── delegate.py           # M4: subagent delegation (delegate_task, intercepted in the loop)
 tests/                    # pytest; no API key or network needed
 开发路线.md                # the original M0→M5 design blueprint, in Chinese (not a description of current state)
 ```
 
-These files are currently **empty placeholders** — don't assume a feature exists because its file does: `loop.py`, `budget.py`, `delegate.py`, `prompt.py`, `cli.py`, `memory/*`, `tools/{dispatch,executor,state_tools}.py`, `tools/builtin/shell_tool.py`.
+These files are currently **empty placeholders** — don't assume a feature exists because its file does: `loop.py`, `budget.py`, `prompt.py`, `cli.py`, `memory/*`, `tools/{dispatch,executor,state_tools}.py`, `tools/builtin/shell_tool.py`.
 
 ## Testing
 
@@ -178,7 +189,7 @@ pytest -m slow          # only the real process-kill crash-recovery tests
 
 Tests need no API key and no network: the `fake_llm` fixture in `tests/conftest.py` replaces `mini_agent.agent.call_llm` with scripted responses, which makes the whole loop deterministic.
 
-> `tests/test_delegate.py` and `tests/test_memory.py` are empty and collect nothing. A green run says nothing about M4 / M5 — those parts aren't written yet.
+> `tests/test_memory.py` is empty and collects nothing, so a green run says nothing about M5 — that part isn't written yet. (M4's `tests/test_delegate.py` has 26 cases covering isolation, toolset intersection, recursion depth and the spawn budget.)
 
 On a fresh clone, run the protoc command from *Quick start* once first; otherwise `test_grpcserver.py` fails with ImportError at collection time.
 
@@ -205,7 +216,7 @@ CI does **not** check that `mini_agent/proto/` matches the authoritative copy in
 | `thinking` | Text that comes with a `tool_calls` response | log only |
 | `tool_call` | **Before** each dispatch | log only |
 | `tool_result` | After each tool finishes | log only |
-| `compacting` / `compacted` | Compaction starts / ends (`compacted` carries an `ok` field) | Currently sent as `EVENT_TYPE_UNSPECIFIED` with a readable payload; adding dedicated enum values to the proto is a cross-repo change not yet made |
+| `compacting` / `compacted` | Compaction starts / ends (`compacted` carries an `ok` field) | Has dedicated enum values (`EVENT_TYPE_COMPACTING` / `_COMPACTED`) that the Go side recognises; still progress events, logged only |
 | `finished` | `run_conversation` returns normally | → `succeeded` |
 | `error` | The task raised (payload has no traceback, truncated to 2000 chars) | → `failed`, payload is the failure reason |
 

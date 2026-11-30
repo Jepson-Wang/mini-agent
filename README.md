@@ -32,9 +32,11 @@ mini-agent 是一个**学习型**项目：不依赖 LangChain 之类的框架，
 | **ReAct 工具循环** | 模型返回 `tool_calls` 就执行并回填结果，直到给出纯文本回答。`IterationBudget` 限制轮数，用完时再发一次不带工具的请求，逼模型给出文字答复，而不是无限循环。 |
 | **崩溃恢复，工具只执行一次** | 每条消息即时写入 SQLite（WAL）。幂等记录先于工具结果落库：崩在两次写入之间，`--resume` 会从幂等表取回真实结果补上，**不会重跑**有副作用的工具。 |
 | **上下文自动压缩** | 用"上一次请求的 usage 作锚点 + 增量估算"计算下一次请求有多大，超过阈值就把中段历史滚动总结成检查点。压缩失败时降级处理；被服务端以"上下文超长"拒绝时，强制压缩一次再重试。 |
-| **工具系统** | 工具在 import 时自注册，按名字排序（让 DeepSeek 的前缀缓存能命中）。`dispatch()` 永不抛异常，错误统一以 JSON 返回。内置文件读写（带沙箱）、`web_search`、`web_fetch`（带 SSRF 防护）。 |
+| **工具系统** | 工具在 import 时自注册，按名字排序（让 DeepSeek 的前缀缓存能命中）。`dispatch()` 永不抛异常，错误统一以 JSON 返回。内置文件读写（带沙箱、`read_file` 支持分页读大文件）、`web_search`、`web_fetch`（带 SSRF 防护）。 |
 | **两个平级入口** | CLI REPL，以及给 Go 后端调用的 gRPC 服务端流式接口（`RunTask`），支持进度事件推送与任务取消。 |
 | **默认安全** | 文件沙箱根目录与仓库隔离，模型读不到 `.env`；gRPC 默认只监听回环地址，往外绑定时没有合格 token 就拒绝启动；密钥字段不进 `repr()`。 |
+| **上下文有界** | 单次工具输出有上限，**一轮内所有工具输出的合计**也有上限；`read_file` 分页，读不到的部分能接着读。全程不依赖压缩来兜底 —— 压缩永远不碰模型还没读过的那一轮。 |
+| **子代理委派** | `delegate_task` 派一个**全新**的子代理去干活，父只拿到它的总结。子代理与父**完全隔离**（独立会话、独立预算、工具集是父的子集、不能再往下派），所以宽范围的探索不会撑爆父的上下文。 |
 
 ## 架构
 
@@ -64,7 +66,8 @@ loop:
     需要压缩吗？ → 需要就先压缩
     调用模型（被拒为上下文超长 → 强制压缩一次、视图变了才重试一次）
     返回了 tool_calls？
-        是 → 逐个执行：截断超长输出 → 写幂等表 → 写 tool 消息 → 回到 loop
+        是 → 逐个执行：把本轮剩余额度注入工具（工具自己收窄输出）
+             → 兜底截断超长输出 → 写幂等表 → 写 tool 消息 → 回到 loop
         否 → 纯文本回答，本轮结束
 ```
 
@@ -119,7 +122,12 @@ python -m mini_agent.grpcserver.server   # 默认 127.0.0.1:50051
 | `MINI_AGENT_COMPRESSION` | 开 | 设为 `0` / `false` / `no` / `off` 关闭压缩 |
 | `MINI_AGENT_CONTEXT_WINDOW` | `128000` | **预算**窗口（刻意小于模型上限），决定何时触发压缩 |
 | `MINI_AGENT_COMPRESS_TRIGGER_RATIO` | `0.5` | 请求达到 `ratio × 窗口` 时压缩 |
-| `MINI_AGENT_TOOL_OUTPUT_MAX_TOKENS` | `窗口 // 10` | 单次工具输出的 token 上限，超出截断 |
+| `MINI_AGENT_TOOL_OUTPUT_MAX_TOKENS` | `窗口 // 10` | **单次**工具输出的 token 上限，超出截断（运行时兜底，工具能自己收窄时轮不到它） |
+| `MINI_AGENT_TOOL_OUTPUT_ROUND_MAX_TOKENS` | `max(窗口 // 4, 单次上限)` | **一轮内所有**工具输出的合计上限（按调用顺序贪心分配，额度用尽则只留占位）。显式设得比单次上限还小时会打 stderr 告警 —— 单次上限从此永不生效 |
+| `MINI_AGENT_FILE_PAGE_MAX_TOKENS` | `窗口 // 12` | `read_file` 一页的 token 上限；超出就分页，模型用 `offset` 接着读。**按最终 JSON 计费**（转义后的体积），并取它与单次工具输出上限、本轮剩余额度的较小值 |
+| `MINI_AGENT_COMPACTION_KEEP_CHECKPOINTS` | `3` | 每个会话保留几条压缩检查点，更旧的自动回收（检查点是派生数据，随时可重压） |
+| `MINI_AGENT_DELEGATE_MAX_TURNS` | `10` | **子代理自己的**轮数上限（独立于父的 `MAX_TURNS` —— 委派出去的活通常更窄，给太多轮就是给它一张可以无限探索的发票） |
+| `MINI_AGENT_DELEGATE_MAX_SPAWN` | `4` | 一棵会话树总共能开几个子代理（记在根会话上；这是**成本闸**，不是功能开关 —— 关掉委派请从 toolset 里去掉 `delegate`） |
 | `MINI_AGENT_GRPC_HOST` | `127.0.0.1` | 改成非回环地址时**必须**同时配 token |
 | `MINI_AGENT_GRPC_PORT` | `50051` | 与 Go 侧 `AGENT_ADDR` 对齐 |
 | `MINI_AGENT_GRPC_MAX_WORKERS` | `16` | 并发上限（一个任务占两个线程） |
@@ -144,6 +152,8 @@ python -m mini_agent.grpcserver.server   # 默认 127.0.0.1:50051
 
 - **并发安全。** gRPC 入口是多线程的。对 SQLite 连接的**每一次**访问（包括读）都持锁，因为 `check_same_thread=False` 只是关掉了检查，并不会让连接变成线程安全的。不加锁的并发读曾经读出 `content=None` 的行，造成静默丢消息。
 
+- **委派的价值在于隔离，不在于多一个干活的。** 子代理跑在**自己的会话**里，父的上下文中只有"委派调用"和"最终总结"，看不到子代理的中间推理和工具调用。最小权限由三道闸保证：工具集取**父的子集**（父没有的会被丢掉，并告诉模型）、**禁递归**（子代理既看不见 `delegate_task`，深度到顶也硬拒绝）、**全树 spawn 预算**（记在根会话上，用一条 `UPDATE ... WHERE` 原子扣减，并发也超发不了）。
+
 ## 项目结构
 
 ```text
@@ -161,12 +171,13 @@ mini_agent/
 │   ├── model_tools.py    # 同步 → 异步桥
 │   └── builtin/          # file_tools · web_tool · add_tool
 ├── persistence/          # SessionDB（WAL）、建表与 schema 迁移
-└── context/              # token 计数、压缩触发、LLMCompressor
+├── context/              # token 计数、压缩触发、LLMCompressor
+└── delegate.py           # M4：子代理委派（delegate_task，loop 内拦截）
 tests/                    # pytest；不需要 API key，也不访问网络
 开发路线.md                # 最初的 M0→M5 设计蓝图（不是现状说明）
 ```
 
-以下文件目前是**空的占位**，别因为文件存在就以为功能已实现：`loop.py`、`budget.py`、`delegate.py`、`prompt.py`、`cli.py`、`memory/*`、`tools/{dispatch,executor,state_tools}.py`、`tools/builtin/shell_tool.py`。
+以下文件目前是**空的占位**，别因为文件存在就以为功能已实现：`loop.py`、`budget.py`、`prompt.py`、`cli.py`、`memory/*`、`tools/{dispatch,executor,state_tools}.py`、`tools/builtin/shell_tool.py`。
 
 ## 测试
 
@@ -178,7 +189,7 @@ pytest -m slow          # 只跑真 kill 进程的崩溃恢复测试
 
 测试不需要 API key，也不访问网络：`tests/conftest.py` 提供的 `fake_llm` fixture 会把 `mini_agent.agent.call_llm` 换成脚本化的假响应，整个循环因此是确定性的。
 
-> 注意 `tests/test_delegate.py` 和 `tests/test_memory.py` 是空文件，它们什么都不收集。所以全绿不代表 M4 / M5 没问题，那两部分还没写。
+> 注意 `tests/test_memory.py` 是空文件，它什么都不收集。所以全绿不代表 M5 没问题，那部分还没写（M4 的 `tests/test_delegate.py` 已有 26 条用例，覆盖隔离、工具集交集、递归深度、spawn 预算）。
 
 干净 clone 上要先跑一次「快速开始」里的 protoc 生成命令，否则 `test_grpcserver.py` 在收集阶段就会 ImportError。
 
@@ -205,7 +216,7 @@ CI **不检查** `mini_agent/proto/` 和 backend 那份权威副本是否一致�
 | `thinking` | 模型带着 tool_calls 返回时附带的文字 | 只记日志 |
 | `tool_call` | 每次 dispatch **之前** | 只记日志 |
 | `tool_result` | 每次工具执行完 | 只记日志 |
-| `compacting` / `compacted` | 压缩开始 / 结束（`compacted` 带 `ok` 字段） | 目前以 `EVENT_TYPE_UNSPECIFIED` 发出，payload 照常可读；proto 加上专门的枚举是跨仓库改动，尚未做 |
+| `compacting` / `compacted` | 压缩开始 / 结束（`compacted` 带 `ok` 字段） | 有专属枚举（`EVENT_TYPE_COMPACTING` / `_COMPACTED`），Go 侧认得；仍是进度事件，只记日志 |
 | `finished` | `run_conversation` 正常返回 | → `succeeded` |
 | `error` | 任务抛出异常（payload 不带 traceback，截断到 2000 字符） | → `failed`，payload 作为失败原因 |
 
@@ -234,6 +245,8 @@ python -m grpc_tools.protoc \
 ```
 
 生成的 `*_pb2*.py` 已被 gitignore，不入库；`mini_agent/gen/` 下手写的几个 `__init__.py` 要入库。顶层那个带着一段**必需**的 `sys.path` 补丁，因为 protoc 生成的代码内部用的是顶层绝对导入 `from agent.v1 import ...`。
+
+**加枚举值 = 两边同时升。** 枚举是开放的，所以先发哪边都不会崩：对面还没认的新值会落进 `toEvent` 的 `EventUnknown` 分支（照样往下发、只多一条 Warn）。但只有两边都升了，那条"对面升级了、我们没跟上"的告警才不会被日常事件淹没 —— 之前压缩事件按 `UNSPECIFIED` 发，就是这个毛病。
 
 </details>
 

@@ -387,10 +387,13 @@ class LLMCompressor:
       挂上去就是一个错误的锚点。
     """
 
-    def __init__(self, db, window: int, llm: Optional[Callable] = None):
+    def __init__(self, db, window: int, llm: Optional[Callable] = None, keep: int = 3):
         self.db = db
         self.window = window
         self._llm = llm
+        # 每个 session 保留几条检查点（见 MiniSessionDB.prune_compactions）。
+        # 检查点是派生数据，旧的可以回收；keep 的下限是 1（最新一条永远不删）。
+        self.keep = max(1, int(keep))
 
     def _call(self, messages: list[dict]):
         if self._llm is not None:
@@ -452,6 +455,21 @@ class LLMCompressor:
                 f"检查点写入被拒绝 session={sid} first_kept_seq={boundary}",
                 boundary=boundary,
             )
+        # 回收旧的检查点：只保留最近 keep 条。
+        # ★ 失败不影响这次压缩的结果 —— 检查点已经写好、摘要已经生效，回收只是
+        #   housekeeping（省一点存储）。这里吞掉异常只记日志：让一个纯粹的清理
+        #   动作把"压缩失败"变成"这轮压缩失败"是本末倒置。
+        try:
+            removed = self.db.prune_compactions(sid, self.keep)
+            if removed:
+                logger.info(
+                    "回收旧检查点 session=%s 删除=%d条 保留=%d条",
+                    sid, removed, self.keep,
+                )
+        except Exception:
+            logger.exception(
+                "回收旧检查点失败（不影响本次压缩结果）session=%s", sid
+            )
         logger.info("压缩完成 session=%s first_kept_seq=%s", sid, boundary)
 
     @staticmethod
@@ -485,13 +503,13 @@ def build_compression(db) -> dict:
       测试用 monkeypatch 改 settings 字段时，每次调用都能读到最新值。
     ★ 关闭时返回空 dict —— Agent 只收到 kwargs，没有 compressor/policy 就完全不检查。
     """
-    from mini_agent.config import settings
+    from mini_agent.config import compactions_keep, settings
 
     if not settings.compression_enabled:
         return {}
     window = settings.context_window
     return {
-        "compressor": LLMCompressor(db, window),
+        "compressor": LLMCompressor(db, window, keep=compactions_keep()),
         "policy": CompressionPolicy(window, settings.compress_trigger_ratio),
     }
 

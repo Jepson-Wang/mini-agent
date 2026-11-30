@@ -68,6 +68,40 @@ def test_tiny_budget_never_raises(max_tokens):
 
 
 # ---------------------------------------------------------------------------
+# 1b. 截断标记要区分**两种原因**
+# ---------------------------------------------------------------------------
+
+def test_round_reason_mentions_the_round_budget():
+    """★ 轮次总闸导致的截断，标记必须写"总预算"，不能写"单次上限"。
+
+    模型据此判断该怎么办：单次上限 → 重试没用（内容本来就那么多）；
+    轮次总闸 → 下一轮单独调用才有完整结果。混用文案会让模型以为是
+    "文件被截短了"，于是去翻不存在的页。
+    """
+    out = truncate_tool_output(ASCII, 300, reason="round")
+    assert "本轮工具输出总预算" in out
+    assert "下一轮" in out
+    assert "超过单次上限" not in out
+
+
+def test_per_call_reason_mentions_the_single_call_cap():
+    out = truncate_tool_output(ASCII, 300, reason="per_call")
+    assert "超过单次上限" in out
+    assert "本轮工具输出总预算" not in out
+
+
+def test_the_two_reasons_produce_different_markers():
+    """同一段文本、同一个上限，不同原因 → 不同字节。
+
+    确定性契约的一部分：结果只由 (text, max_tokens, reason) 决定。
+    """
+    a = truncate_tool_output(ASCII, 300, reason="per_call")
+    b = truncate_tool_output(ASCII, 300, reason="round")
+    assert a != b
+    assert truncate_tool_output(ASCII, 300, reason="round") == b
+
+
+# ---------------------------------------------------------------------------
 # 2. 中文：防"按字符数 × 0.3 近似"的实现
 # ---------------------------------------------------------------------------
 

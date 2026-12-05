@@ -13,9 +13,6 @@ from typing import Optional
 
 from dotenv import load_dotenv
 
-# import 时自动加载项目根目录的 .env（若不存在则静默跳过）
-load_dotenv()
-
 # DeepSeek 的 OpenAI 兼容端点
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 
@@ -23,6 +20,14 @@ DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 # 用 __file__ 推导而不是 Path.cwd()，是因为包已 editable 安装，在任意目录
 # 都能 `python -m mini_agent`——用 cwd 的话库和日志会跟着启动目录到处跑。
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+# import 时加载项目根目录的 .env（不存在则静默跳过）。
+# ★ 显式给路径，不用无参 load_dotenv()：无参版靠 find_dotenv() 从调用栈里
+#   "调用者所在文件"的目录往上逐级找，交互式/打包环境下又改成从 cwd 找 ——
+#   找到哪个 .env 取决于怎么启动，是隐式行为。钉死在 PROJECT_ROOT 和上面
+#   "不用 cwd"是同一个理由。
+# ★ override 保持默认 False：shell/容器/CI 注入的真实环境变量优先于 .env。
+load_dotenv(PROJECT_ROOT / ".env")
 
 # agent 的全部运行时状态（state.db / logs / 将来的 MEMORY.md、skills）都挂在这里。
 # 放项目内而不是 ~/.mini_agent：每个 checkout 一份干净的状态，删了重来即可。

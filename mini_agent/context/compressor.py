@@ -22,15 +22,14 @@ from typing import Callable, Optional, Protocol
 
 from mini_agent.context.tokens import TokenCount, estimate_message
 from mini_agent.log import get_logger
+# ★ summary 的渲染规则住在 persistence 层（mini_agent/persistence/view.py 的说明）:
+#   持久化层要复用它，又不能反向依赖 context 层（方向是 context → persistence）。
+#   这里 re-export，是为了保住既有的引用路径:from mini_agent.context.compressor import
+#   SUMMARY_PREFIX, apply_summary。
+from mini_agent.persistence.view import SUMMARY_PREFIX, apply_summary
 from mini_agent.schema import Message
 
 logger = get_logger(__name__)
-
-# 渲染 summary 时加的固定前缀。固定 = 压缩之后的请求前缀**逐字节可复现**,
-# DeepSeek 的上下文缓存(cache hit 要求前缀完全相同)才有机会命中;同一检查点
-# 渲染两次得到不同字节,每次请求都是缓存未命中,压缩省下的 token 又被延迟
-# 和价格赔回去。方括号大写标记同时提醒模型"这不是用户的原话"。
-SUMMARY_PREFIX = "[CONTEXT COMPACTION] 以下是此前对话的摘要，之后是原始对话的延续。\n\n"
 
 # 被压缩段内最后一条用户消息的**逐字**副本，放在摘要正文前面。
 #
@@ -42,9 +41,6 @@ SUMMARY_PREFIX = "[CONTEXT COMPACTION] 以下是此前对话的摘要，之后�
 #   完全取决于模型；代码拼接是确定性的，可测、可复现，也不占总结调用的输出预算。
 VERBATIM_HEADER = "## 被压缩段内最后一条用户消息（原话，逐字保留）\n"
 VERBATIM_END = "\n\n## 摘要\n"
-
-# 合并进原有 user 消息时的分隔符:让模型一眼看出"摘要 | 用户原话"两段。
-_SUMMARY_SEPARATOR = "\n\n---\n\n"
 
 # ---------------------------------------------------------------------------
 # 边界选择 / 总结渲染 / 降级的参数。放在模块顶部是因为它们是一条链上的口径：
@@ -82,55 +78,6 @@ def _prune_placeholder(chars: int) -> str:
         f"[Old tool output ({chars} chars) was cleared because it is too old. "
         f"Re-run the tool if you still need it.]"
     )
-
-
-def apply_summary(
-    messages: list[Message],
-    seqs: list[int | None],
-    summary: str | None,
-) -> tuple[list[Message], list[int | None]]:
-    """把检查点 summary 渲染进消息视图(D4:summary 一律以 role="user" 出现)。
-
-    规则:
-      - summary 为 None(没有生效的检查点)→ 原样返回内容的**副本**。
-      - 第一条保留消息是 assistant(压缩边界正好在一轮工具调用中途)→ 在它前面
-        插一条独立的 user summary。
-      - 第一条保留消息是 user → 把 summary 拼到这条 user 的内容前面,用
-        "\\n\\n---\\n\\n" 隔开,**不另起一条**。
-
-    为什么要合并:请求里 system 之后的第一条必须是 user,而且**不能出现连续两条
-    user**(DeepSeek 对连续同 role 的容忍度没有保证,而且两条 user 在语义上就是
-    "两个不同的发言者",模型容易只回应后一条、把摘要当成可有可无的前言)。
-    合并之后"摘要 + 用户原话"仍是**一条** user 消息、一次发言。
-
-    ★ 只生成内存视图,不改入参。 入参里的 Message 可能还被别处引用(比如去算
-      fingerprint 或做别的视图),就地改 content 会让"库里是什么"和"内存里是什么"
-      悄悄分叉。model_copy 出一份新对象,原来的对象一个字段都不动。
-    ★ 渲染确定性:只用字符串拼接,不读时间、不读随机数、不依赖 dict 顺序;
-      同一 (messages, summary) 必然产出同样的字节。
-    ★ seqs 与 messages 同步变更:合成/合并出来的那条 seq 为 None —— 它不是库里的
-      原始行。把合并后的消息记成原来那条 user 的 seq 会让下游以为"库里就是这段
-      带摘要的内容",于是边界、幂等、落库判断全错。
-    """
-    if summary is None:
-        # 返回新列表:调用方可以随意往里 append,不会影响这里收到的列表。
-        return list(messages), list(seqs)
-    if len(messages) != len(seqs):
-        raise ValueError(
-            f"apply_summary: messages({len(messages)}) 与 seqs({len(seqs)}) 长度不一致"
-        )
-
-    summary_text = SUMMARY_PREFIX + summary
-    if messages and messages[0].role == "user":
-        head = messages[0]
-        merged = head.model_copy(
-            update={"content": summary_text + _SUMMARY_SEPARATOR + (head.content or "")}
-        )
-        return [merged, *messages[1:]], [None, *seqs[1:]]
-
-    # 空列表或第一条是 assistant:独立插入。空列表时也插 —— 一段"只有摘要"的
-    # 上下文虽然没什么可答的,但它至少形状合法(第一条是 user)。
-    return [Message(role="user", content=summary_text), *messages], [None, *seqs]
 
 
 # ---------------------------------------------------------------------------

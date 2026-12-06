@@ -18,7 +18,7 @@ import grpc
 import pytest
 
 import mini_agent.agent as agent_mod
-from mini_agent.agent import Agent, CANCELLED_MARKER
+from mini_agent.agent import Agent, INTERRUPTED_MARKER
 from mini_agent.gen.agent.v1 import agent_pb2, agent_pb2_grpc
 from mini_agent.llm import LLMReply
 from mini_agent.persistence.session_db import PersistenceError
@@ -208,6 +208,34 @@ def test_budget_exhausted_reports_error_not_finished(serve):
     assert "budget" in events[-1].payload.lower()
 
 
+def test_resent_budget_exhausted_task_still_reports_error(serve):
+    """预算耗尽的任务用同一个 task_uid 重发：第二次也必须是 error，不能变成 finished。
+
+    重放路径读的是落库的结局（Message.completed）；若一律报 completed=True，
+    Go 会把一个没答出来的任务标成成功。
+    """
+    calls = {"n": 0}
+    step = iter(range(1000))
+
+    def llm(messages, tools=None):
+        calls["n"] += 1
+        return _reply(Msg(
+            content="还要调",
+            tool_calls=[FakeToolCall(f"c{next(step)}", "echo", {"text": "x"})],
+        ))
+
+    stub, _ = serve(llm, max_turns=3)
+
+    first = run_task(stub, "t_bud2", "s_bud2", "永远做不完的事")
+    n_after_first = calls["n"]
+    second = run_task(stub, "t_bud2", "s_bud2", "永远做不完的事")
+
+    assert type_names(first)[-1] == "EVENT_TYPE_ERROR"
+    assert type_names(second)[-1] == "EVENT_TYPE_ERROR"
+    assert "budget" in second[-1].payload.lower()
+    assert calls["n"] == n_after_first                 # 重放没再调 LLM
+
+
 # ---------- 绊线二：取消之后不能吞掉下一句话 ----------
 
 
@@ -220,7 +248,9 @@ def test_cancel_does_not_swallow_next_task_input(serve, db):
     全新的输入，却会被当成重试丢掉，用户换了问题、模型接着答上一个被取消的
     问题，而新问题永远丢了。
 
-    修法是 _seal_cancelled_turn：被取消的回合退出前补一条纯文本 assistant 封口。
+    gRPC 路径带 task_uid：取消时**不当场封口**（断流取消后 Go 会用同一个 task_uid
+    重发，封了口就成了重复任务）；下一个不同 task_uid 的任务到来时才惰性封口
+    （INTERRUPTED_MARKER），然后新输入照常落库。
     """
     stub, _ = serve(endless_tools(delay=0.4))
 
@@ -238,18 +268,44 @@ def test_cancel_does_not_swallow_next_task_input(serve, db):
     assert stub.CancelTask(agent_pb2.CancelTaskRequest(task_uid="t_cancel")).cancelled
     assert done.wait(timeout=15), "取消后流没有及时结束"
 
-    # 封口标记在，且 transcript 不再是"跑了一半"的样子
+    # 带 task_uid 的取消不封口：transcript 仍停在半路，留给同 uid 的重发接着跑
     history = db.recover("s_shared")
-    assert history[-1].role == "assistant"
-    assert history[-1].content == CANCELLED_MARKER
-    assert not history[-1].tool_calls
+    assert not (history[-1].role == "assistant" and not history[-1].tool_calls)
 
     # 关键断言：下一个任务的输入必须进库
     stub2, _ = serve(iter_llm([Msg(content="任务B的答案")]))
     run_task(stub2, "t_next", "s_shared", "任务B：做完全不同的Y")
 
-    users = [m.content for m in db.recover("s_shared") if m.role == "user"]
+    full = db.recover("s_shared")
+    users = [m.content for m in full if m.role == "user"]
     assert users == ["任务A：做X", "任务B：做完全不同的Y"], users
+    # 旧任务被惰性封口
+    assert INTERRUPTED_MARKER in [m.content for m in full if m.role == "assistant"]
+
+
+def test_resent_task_uid_is_idempotent_across_runtask_calls(serve, db):
+    """Go 用同一个 task_uid 重发已完成的任务：库里只有一条 user，且不再调 LLM。
+
+    server 把 request.task_uid 传给 run_conversation，它就是重试幂等键。
+    """
+    calls = {"n": 0}
+
+    def llm(messages, tools=None):
+        calls["n"] += 1
+        return _reply(Msg(content="只答一次"))
+
+    stub, _ = serve(llm)
+
+    first = run_task(stub, "t_idem", "s_idem", "同一个问题")
+    second = run_task(stub, "t_idem", "s_idem", "同一个问题")
+
+    assert type_names(first)[-1] == "EVENT_TYPE_FINISHED"
+    assert type_names(second)[-1] == "EVENT_TYPE_FINISHED"
+    assert json.loads(first[-1].payload)["final_response"] == "只答一次"
+    assert json.loads(second[-1].payload)["final_response"] == "只答一次"
+    assert calls["n"] == 1
+    users = [m for m in db.recover("s_idem") if m.role == "user"]
+    assert [(m.content, m.task_uid) for m in users] == [("同一个问题", "t_idem")]
 
 
 def test_cancel_emits_no_terminal_event(serve):

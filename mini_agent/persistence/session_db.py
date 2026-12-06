@@ -386,8 +386,9 @@ class MiniSessionDB:
     def try_consume_spawn(self, root_session_id: str, limit: int) -> bool:
         """在全树的根会话上原子地占一个 spawn 名额。成功返回 True。
 
-        ★ 为什么记在**根**上而不是各会话自己头上：预算的意义是"这棵树总共能
-          开多少个子代理"。每个子会话自己记一份的话，深度 1 时限制形同虚设
+        ★ 为什么记在**根**上而不是各会话自己头上：预算的意义是"一个任务内整棵树
+          总共能开多少个子代理"（新任务开始时清零，见 reset_spawn_budget）。
+          每个子会话自己记一份的话，深度 1 时限制形同虚设
           （每个子代理都能再开 limit 个）。记在根上，一棵树共用一个池子。
 
         ★ 为什么用 UPDATE ... WHERE 而不是"读出来 +1 再写回去"：并发两个委派
@@ -404,6 +405,26 @@ class MiniSessionDB:
                     (root_session_id, limit),
                 )
                 return cur.rowcount == 1
+
+    def reset_spawn_budget(self, session_id: str) -> None:
+        """把会话上的 spawn 计数清零 —— 新任务开始时调用。
+
+        ★ 委派名额按**任务**计（每条新的用户输入一个任务），而不是按会话一生计：
+          gRPC 下一个 session_id 是一整段多轮对话，计数永不清零的话，委派 N 次
+          之后这段对话就再也派不出子代理了。
+
+        ★ 清零是幂等的（执行多少次结果都是 0），所以调用方可以把它放在"记录用户
+          消息"之前、不需要和那次写放进同一个事务：崩在两次写之间，重来时会再
+          清零一次，无害。
+
+        ★ 对子会话调用也无害：子会话行上的计数本来就不用（预算只记在根会话上）。
+        """
+        with self._db_guard("reset_spawn_budget"):
+            with self._write_txn() as c:
+                c.execute(
+                    "UPDATE sessions SET spawn_budget_used = 0 WHERE session_id = ?;",
+                    (session_id,),
+                )
 
     def ensure_session(
         self, session_id: str, parent_session_id: str | None = None, depth: int = 0
@@ -879,6 +900,46 @@ class MiniSessionDB:
             if msg.role == "user" and msg.content:
                 return msg.content
         return None
+
+    def last_user_task_uid(self, session_id: str) -> str | None:
+        """该 session 最新一条 role=user 消息上记的 task_uid；没有则 None。
+
+        给 Agent.run_conversation 判"这次调用是不是同一个任务的重发"用。
+
+        ★ 必须直接读 messages 表，不能读 load_context 的视图。 压缩可能已经把最后
+          那条 user 折进了检查点摘要，它不在 load_context().messages 里 —— 从视图找
+          会找不到，同一个任务的重发就被误判成新任务。
+        ★ 按 role 列取最新一行（ORDER BY seq DESC LIMIT 1），不往前翻：最新那条
+          user 就是"当前任务"，翻到更老的会把已经结束的旧任务认成当前任务。
+        ★ 坏行按 recover 金规则降级：JSON 解析失败 / role 与列不一致 → 告警并返回 None，
+          绝不抛 —— 一行坏数据不能让这个 session 再也收不了新任务。
+          旧行（本字段上线前写的）没有 task_uid，同样返回 None。
+        """
+        with self._db_guard(f"last_user_task_uid(session={session_id})"):
+            with self._read() as c:
+                row = c.execute(
+                    "SELECT seq, content FROM messages "
+                    "WHERE session_id = ? AND role = 'user' "
+                    "ORDER BY seq DESC LIMIT 1;",
+                    (session_id,),
+                ).fetchone()
+        if row is None:
+            return None
+        try:
+            msg = Message.model_validate_json(row["content"])
+        except (ValidationError, ValueError, TypeError):
+            logger.warning(
+                "last_user_task_uid: 最新 user 行损坏，按无 task_uid 处理 (session=%s, seq=%s)",
+                session_id, row["seq"],
+            )
+            return None
+        if msg.role != "user":
+            logger.warning(
+                "last_user_task_uid: role 列与 JSON 不一致，按无 task_uid 处理 (session=%s, seq=%s)",
+                session_id, row["seq"],
+            )
+            return None
+        return msg.task_uid
 
     def load_context(self, session_id: str) -> LoadedContext:
         """给 Agent 用的历史装载:有检查点就只读检查点之后那一段,附上 summary。

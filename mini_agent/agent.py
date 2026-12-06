@@ -64,6 +64,12 @@ class TaskCancelled(Exception):
 # 被取消的回合在 transcript 上的封口标记，见 _seal_cancelled_turn。
 CANCELLED_MARKER = "(上一轮任务被取消，未完成)"
 
+# 惰性封口用的标记：新任务（不同 task_uid）到来时，上一个任务还停在半路，补一条
+# 纯文本 assistant 把它收尾。
+# ★ 措辞刻意不写"被取消"：这条封口发生在**下一个任务到来时**，旧任务可能是被取消、
+#   也可能是被调用方放弃（Go 重试耗尽后标失败），这里无从区分，不能替它下结论。
+INTERRUPTED_MARKER = "(上一轮任务未完成即中断)"
+
 # 预算耗尽、收尾调用仍只返回 tool_calls 且没有文本时的兜底内容。它会落库，
 # 所以下一轮模型也读得到。
 _BUDGET_EXHAUSTED = "(stopped: iteration budget exhausted)"
@@ -126,6 +132,11 @@ def _turn_in_flight(history: list[Message]) -> bool:
     半路死了，而**用户那句话早已落库**（它是先写库再调 LLM 的）—— 这次是调用方
     在重试，绝不能再记一遍，否则 transcript 里会多出一条重复的 user。
 
+    ★ 这只是**形状**判据，只说"上一回合没跑完"，不说"这次调用是它的重试"。
+      调用方提供 task_uid 时，"是不是重试"由 task_uid 判定（见 run_conversation），
+      本函数只用来回答"旧回合要不要补封口"；没有 task_uid（CLI、子代理）时才
+      直接拿它当"重试 vs 新输入"的判据。
+
     ★ 别用「末条是不是 user」这个朴素判据。 它只抓得住"崩在首次 LLM 调用"这一种
       崩溃点；崩在工具执行之后时历史以 tool 结尾，会被漏判，插出
       [user, assistant(tool_calls), tool, user] 这种更难看的东西。
@@ -160,6 +171,10 @@ class _Turn:
 
     # 取消探针：返回 True 表示"别跑了"。在每个可中断的点被调用，见 _check_cancelled。
     cancel_check: Optional[Callable[[], bool]] = None
+
+    # 调用方给的任务 uid（重试幂等键）；None = 调用方不提供（CLI、子代理），
+    # 此时走按 transcript 形状判断的旧逻辑。取消路径要看它决定封不封口。
+    task_uid: Optional[str] = None
 
     # M3：和 messages 一一对应，是每条消息在库里的 seq。合成消息（补桩、summary、
     # 合并后的 user）是 None —— 它们不是库里的行。压缩选边界、D1 裁剪都靠它
@@ -293,10 +308,20 @@ class Agent:
         if cancelled:
             raise TaskCancelled(f"session={turn.session_id} 收到取消信号")
 
+    def _seal_turn(self, turn: _Turn, marker: str) -> None:
+        """补一条内容为 marker 的纯文本 assistant，把半路的回合收尾。写库失败会抛。"""
+        self._record(turn, Message(role="assistant", content=marker))
+
     def _seal_cancelled_turn(self, turn: _Turn) -> None:
         """给被取消的回合在 transcript 上封口，让它不再看起来像"跑了一半"。
 
-        ★ 少了这一步会静默丢用户输入。 _turn_in_flight 的判据是"末条不是纯文本
+        **只在没有 task_uid 时调用**（CLI、子代理）。带 task_uid 的任务被取消时不封口：
+        流中断 → 取消 → Go 用同一个 task_uid 重发，如果这里封了口，重发会被
+        误读成新输入，用户消息记两遍、整个任务重跑（工具换了新幂等键再执行一次）。
+        不封口的回合留在 in-flight 状态，同 task_uid 的重发接着跑；不同 task_uid 的
+        新任务到来时由 run_conversation 惰性封口（INTERRUPTED_MARKER）。
+
+        ★ 少了这一步会静默丢用户输入（无 task_uid 时）。 _turn_in_flight 的判据是"末条不是纯文本
         assistant"，它原本只可能由**崩溃**造成，所以推断"调用方在重试、用户那句话
         早已落库"是对的。取消打破了这个前提：取消之后同一个 session 的下一个任务
         带的是**全新的用户输入**，却会被当成重试而不予记录 —— 用户换了个问题，
@@ -315,7 +340,7 @@ class Agent:
         "任务被取消了"这个真正的结局盖掉。
         """
         try:
-            self._record(turn, Message(role="assistant", content=CANCELLED_MARKER))
+            self._seal_turn(turn, CANCELLED_MARKER)
         except Exception:
             logger.exception("给被取消的回合封口时写库失败 session=%s", turn.session_id)
 
@@ -812,6 +837,7 @@ class Agent:
         session_id: str,
         user_message: str,
         *,
+        task_uid: Optional[str] = None,
         on_event: Optional[Callable[[str, str], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
     ) -> dict:
@@ -819,6 +845,17 @@ class Agent:
 
         session_id 由调用方给（Go 铸造、经 gRPC 传入；CLI 自己 mint），本方法不
         持有它 —— 这正是"一个实例服务所有 session"的前提。
+
+        task_uid 是调用方给的**重试幂等键**（gRPC 传 request.task_uid；CLI、子代理
+        不给）。调用方是 at-least-once（断流后用同一个 task_uid 重发），接收方
+        （本方法）必须幂等：
+          - 给了 task_uid：同 uid ⟹ 同一个任务的重发（不重记用户消息、不清零委派名额、
+            接着跑；若该任务已经结束则直接返回落库的结局 Message.completed，不再调 LLM：
+            预算耗尽的任务重发仍报 completed=False，不会被当成成功；旧行没有该字段时
+            退回按内容是否等于 _BUDGET_EXHAUSTED 判断，认不出内容是模型原话的旧未完成结局）；不同 uid ⟹
+            新任务（旧回合若停在半路先惰性封口）。取消**不再**当场封口。
+          - 不给（None）：退回按 transcript 形状判断的旧逻辑，行为与加参数前一致，
+            取消仍当场封口。
 
         on_event / cancel_check 也是**每次调用**给的，理由同上：实例是共享的，
         这两个钩子却是一个任务私有的。两者都可以不给（CLI、测试就不给），
@@ -833,10 +870,14 @@ class Agent:
              那一段，summary 由 apply_summary 渲染进视图（M3）。它顺带把上次崩溃留下的残缺轮补桩、
              并从幂等表回填已执行工具的真结果，所以"上次跑到一半挂了"在每轮开头
              就被免费处理掉了。新 session 返回 []，于是新建/续跑两条路合并成一条。
-          3. 记下用户这句话 —— 除非上一回合没跑完（见 _turn_in_flight）。那说明
-             这次是调用方在重试，用户那句话早已落库，再记一遍就重复了；此时直接
-             从补桩后的历史续跑。**取消不会走到这条分支**：被取消的回合在退出前
-             就被 _seal_cancelled_turn 封了口，所以下一个任务的新输入照常记录。
+          3. 判定"新任务 / 重发"，据此清零委派名额（按任务计）并记下用户这句话：
+             - 无 task_uid：上一回合没跑完（见 _turn_in_flight）⟹ 调用方在重试，
+               用户那句话早已落库，不重记、不清零，从补桩后的历史续跑；否则是新任务。
+               此时取消在退出前就被 _seal_cancelled_turn 封了口，所以下一个任务的
+               新输入照常记录。
+             - 有 task_uid：看最新 user 消息上存的 task_uid 是否等于入参。相等 ⟹ 重发
+               （已完成就返回已有答案）；不等 ⟹ 新任务，旧回合在途就先补 INTERRUPTED_MARKER
+               封口。取消时**不封口**（带 task_uid 的取消多半是断流，随后会重发）。
 
         终止：模型返回纯文本（不带 tool_calls）即完成。
         失控保护：IterationBudget 到顶后，再给最后一次"不带 tools"的收尾调用，
@@ -857,16 +898,85 @@ class Agent:
             boundary=ctx.boundary,
             on_event=on_event,
             cancel_check=cancel_check,
+            task_uid=task_uid,
         )
 
-        if not _turn_in_flight(ctx.messages):
-            self._record(turn, Message(role="user", content=user_message))
+        in_flight = _turn_in_flight(ctx.messages)
+        if task_uid is None:
+            # 旧逻辑，按形状判断（CLI、子代理走这里），行为不变。
+            if not in_flight:
+                # ★ 只在"新的用户输入"时清零委派名额，重试不清：in-flight 说明是同一个
+                #   任务在崩溃/流中断后被重发，它带着剩余的名额继续跑。
+                # ★ 清零放在记录用户消息**之前**：清零幂等，崩在两次写之间时，下次
+                #   进来仍判定为"不在途"，再清零一次无害；反过来（先记消息再清零）的话，
+                #   崩在中间会让下次被判成 in-flight 而跳过清零，新任务就继承了
+                #   上个任务剩下的计数。
+                self.db.reset_spawn_budget(session_id)
+                self._record(turn, Message(role="user", content=user_message))
+        else:
+            # ★ 幂等键是调用方给的 task_uid，不是 transcript 的形状。形状只能说"上一回合
+            #   没跑完"，说不出"这次调用是不是它的重发"：断流时 worker 被取消、调用方放弃
+            #   重试后又来了新任务，这两种形状完全一样，只有 task_uid 分得开。
+            # ★ 查 DB 而不是看 ctx.messages：压缩可能已把最后一条 user 折进检查点摘要，
+            #   它不在视图里；从视图找会把同一任务的重发误判成新任务。
+            same_task = (self.db.last_user_task_uid(session_id) == task_uid)
+            if same_task:
+                # 同一任务被重发（场景 A 进程被杀 / B 断流取消）：不记用户消息、不清零名额，
+                # 接着跑。
+                #
+                # 例外：这个任务其实已经跑完了（末条是纯文本 assistant）。调用方是
+                # at-least-once、接收方必须幂等：已完成任务的重复请求不能重新执行
+                # （重新调 LLM / 重跑工具），直接把已有的最终答案还回去。
+                # 但末条若是 CANCELLED_MARKER / INTERRUPTED_MARKER，那是同一任务被旧版本
+                # （或无 task_uid 的路径）封了口的未完成回合，按"未完成任务的重试"
+                # 往下走，不重记用户消息。
+                if not in_flight and ctx.messages:
+                    last_content = ctx.messages[-1].content
+                    if last_content not in (CANCELLED_MARKER, INTERRUPTED_MARKER):
+                        # ★ 重放要还原**落库的结局**，不能一律报 completed=True：预算耗尽
+                        #   的任务也以纯文本 assistant 收尾，若报成功，gRPC 会发 finished
+                        #   而不是 error，调用方把它记成成功（静默的错误答案）。
+                        outcome = ctx.messages[-1].completed
+                        if outcome is None:
+                            # 旧行（本字段出现之前写的）：退回按内容判断。已知限制：认不出
+                            # "内容是模型原话"的旧未完成结局，只影响升级前写入的行。
+                            outcome = last_content != _BUDGET_EXHAUSTED
+                        logger.info(
+                            "同一任务已结束，直接返回已有结局 session=%s task=%s completed=%s",
+                            session_id, task_uid, outcome,
+                        )
+                        return {
+                            # 未完成：和实时路径同一契约，final_response 用固定标记
+                            # （gRPC 把它当 error 的 payload，"budget" 字样是对外契约）。
+                            "final_response": (last_content or "") if outcome else _BUDGET_EXHAUSTED,
+                            "completed": outcome,
+                            "used_turns": 0,
+                        }
+            else:
+                if in_flight:
+                    # 场景 C：旧任务被调用方放弃了（Go 重试耗尽标失败），transcript 还停在
+                    # 半路。先给它补收尾（惰性封口），否则新问题会被当成旧任务的续跑。
+                    # 写库失败直接抛：紧接着记用户消息要写同一个库，吞掉这个错也躲不过。
+                    self._seal_turn(turn, INTERRUPTED_MARKER)
+                # ★ 顺序 封口 → 清零 → 记用户消息，每一步之后崩溃都能收敛：
+                #   - 封口后、记消息前崩：下次最新 user 行仍是旧 task_uid（≠ 新），
+                #     transcript 已不在途 ⟹ 不会二次封口，直接清零 + 记消息；
+                #   - 清零后、记消息前崩：同上，再清零一次无害（幂等）；
+                #   - 记消息后崩：最新 user 行已是新 task_uid ⟹ 同任务，接着跑，不重复。
+                self.db.reset_spawn_budget(session_id)
+                self._record(
+                    turn,
+                    Message(role="user", content=user_message, task_uid=task_uid),
+                )
 
         try:
             return self._run_loop(turn)
         except TaskCancelled:
-            # 封口后原样上抛：调用方要的是"被取消"这个结局，不是一个返回值。
-            self._seal_cancelled_turn(turn)
+            # 无 task_uid：封口后原样上抛（调用方要的是"被取消"这个结局，不是返回值）。
+            # 有 task_uid：不封口 —— 它多半是断流引起的取消，随后会用同一个 task_uid 重发，
+            # 留在 in-flight 才能接着跑；真被放弃的话，下一个新 task_uid 会惰性封口。
+            if turn.task_uid is None:
+                self._seal_cancelled_turn(turn)
             raise
 
     def _run_loop(self, turn: _Turn) -> dict:
@@ -882,6 +992,10 @@ class Agent:
             tools = self._tool_defs()
             self._maybe_compress(turn, tools)
             assistant = self._call_model(turn, tools)
+            if not assistant.tool_calls:
+                # 终止消息：落库前标记"正常完成"，重放（同 task_uid 重发）靠它还原结局。
+                # 直接赋值：Message 可变，不会丢 _call_model 挂上的 usage。
+                assistant.completed = True
             assistant_seq = self._record(turn, assistant)
 
             # 带 tool_calls 时 content 是模型的"我打算干什么"，纯文本时它就是
@@ -919,6 +1033,9 @@ class Agent:
                 role="assistant",
                 content=assistant.content or _BUDGET_EXHAUSTED,
             )
+        # ★ 结局随终止消息落库：两种收尾都是纯文本 assistant，不标记的话
+        #   同 task_uid 重发时无法区分"完成"和"预算耗尽"。
+        assistant.completed = completed
         self._record(turn, assistant)
         return {
             # 未完成时 final_response 仍是固定标记：gRPC 层把它作为 error 的 payload

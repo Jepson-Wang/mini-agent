@@ -17,6 +17,7 @@ import json
 import pytest
 
 from mini_agent.agent import Agent, TaskCancelled
+from mini_agent.schema import Message
 from mini_agent.delegate import (
     DELEGATE_TASK_NAME,
     handle_delegate_task,
@@ -290,11 +291,11 @@ def test_delegation_is_refused_when_the_toolset_does_not_allow_it(db):
 
 
 # ---------------------------------------------------------------------------
-# 5. spawn 预算（全树共用一个池子）
+# 5. spawn 预算（一个任务内全树共用一个池子）
 # ---------------------------------------------------------------------------
 
 def test_the_spawn_budget_is_enforced(db, fake_llm, monkeypatch):
-    """★ 成本闸：一棵树总共能开几个子代理是有上限的。"""
+    """★ 成本闸：一个任务内整棵树能开几个子代理是有上限的。"""
     monkeypatch.setenv("MINI_AGENT_DELEGATE_MAX_SPAWN", "2")
     llm = _script(fake_llm, n_calls=3)
     agent = Agent(db=db, toolset={"file", "delegate"})
@@ -331,6 +332,61 @@ def test_the_spawn_budget_cannot_be_overspent_concurrently(db):
     assert db.try_consume_spawn(root, 2) is True
     assert db.try_consume_spawn(root, 2) is True
     assert db.try_consume_spawn(root, 2) is False
+
+
+def test_the_spawn_budget_resets_for_each_new_task(db, fake_llm, monkeypatch):
+    """★ 名额按任务计：同一会话的第二条用户输入拿到的是一份新的名额。"""
+    monkeypatch.setenv("MINI_AGENT_DELEGATE_MAX_SPAWN", "1")
+    # 两轮脚本接成一条队列：每轮 = 委派 -> 子答 -> 父收尾
+    fake_llm([
+        FakeMessage(content=None, tool_calls=[_delegate_call(call_id="a1")]),
+        FakeMessage(content="子代理的总结"),
+        FakeMessage(content="第一个任务完成"),
+        FakeMessage(content=None, tool_calls=[_delegate_call(call_id="b1")]),
+        FakeMessage(content="子代理的总结"),
+        FakeMessage(content="第二个任务完成"),
+    ])
+    agent = Agent(db=db, toolset={"file", "delegate"})
+    sid = db.create_session()
+
+    agent.run_conversation(sid, "第一个任务")
+    assert db.session_lineage(sid)[2] == 1
+
+    agent.run_conversation(sid, "第二个任务")
+    results = _delegate_results(db, sid)
+    assert len(results) == 2
+    assert "error" not in results[0]
+    assert "error" not in results[1], "新任务应该拿到新的名额"
+    assert db.session_lineage(sid)[2] == 1
+
+
+def test_a_retried_task_keeps_its_spent_budget(db, fake_llm):
+    """★ 重试不清零：崩溃后重发的是同一个任务，带着剩余名额继续。"""
+    sid = db.create_session()
+    # 上一次调用只记下了用户消息就崩了 -> 末条是 user -> in-flight
+    db.append_message(sid, Message(role="user", content="去查一下"))
+    assert db.try_consume_spawn(sid, 10) is True
+    assert db.session_lineage(sid)[2] == 1
+
+    fake_llm([FakeMessage(content="直接答了")])
+    agent = Agent(db=db, toolset={"file", "delegate"})
+    agent.run_conversation(sid, "去查一下")
+
+    assert db.session_lineage(sid)[2] == 1, "重试不该把已花掉的名额清零"
+    rows, _seqs = db._load_rows(sid, from_seq=0)
+    assert [m.role for m in rows].count("user") == 1, "重试也不该重复记用户消息"
+
+
+def test_reset_spawn_budget_is_idempotent_and_reopens_the_budget(db):
+    """清零幂等；清零之后名额重新可用。"""
+    root = db.create_session()
+    assert db.try_consume_spawn(root, 1) is True
+    assert db.try_consume_spawn(root, 1) is False
+
+    db.reset_spawn_budget(root)
+    db.reset_spawn_budget(root)
+    assert db.session_lineage(root)[2] == 0
+    assert db.try_consume_spawn(root, 1) is True
 
 
 # ---------------------------------------------------------------------------

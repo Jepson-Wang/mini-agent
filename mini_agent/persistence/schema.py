@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     
     parent_session_id  TEXT,                       -- 子代理指向其父 session；root 为 NULL
     depth              INTEGER NOT NULL DEFAULT 0,  -- 递归深度，root=0，每下一层 +1
-    spawn_budget_used  INTEGER NOT NULL DEFAULT 0,  -- 全树已 spawn 的子代理数，只在 root 行有意义
+    spawn_budget_used  INTEGER NOT NULL DEFAULT 0,  -- 全树在当前任务内已 spawn 的子代理数，每个新任务清零，只在 root 行有意义
     FOREIGN KEY (parent_session_id) REFERENCES sessions(session_id)
 );
 """

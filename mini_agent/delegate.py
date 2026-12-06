@@ -208,12 +208,12 @@ def handle_delegate_task(
     # 不是"模型要的东西没到手"，报出来反而是噪音。
     unavailable = sorted((explicit - parent_toolset) | (explicit & BLOCKED_FOR_CHILD))
 
-    # ---- 闸 3：全树 spawn 预算 ----
+    # ---- 闸 3：全树 spawn 预算（按任务计） ----
     root_sid = db.root_session_id(parent_session_id)
     spawn_limit = delegate_max_spawn()
     if not db.try_consume_spawn(root_sid, spawn_limit):
         return _err(
-            f"本棵会话树的委派名额已用尽（上限 {spawn_limit}）。"
+            f"本次任务的委派名额已用尽（上限 {spawn_limit}）。"
             "请在当前上下文里自己把这件事做完。",
             spawn_limit=spawn_limit,
         )

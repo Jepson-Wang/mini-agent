@@ -635,6 +635,8 @@ class AgentServicer(agent_pb2_grpc.AgentServiceServicer):
                     out = self._agent.run_conversation(
                         request.session_id,
                         request.input,
+                        # ★ task_uid 是重试幂等键：Go 断流重发同一任务时靠它认出"是同一个"
+                        task_uid=task_uid,
                         on_event=on_event,
                         cancel_check=cancel_check,
                     )

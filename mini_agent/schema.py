@@ -96,6 +96,23 @@ class Message(BaseModel):
     # ★ 也不会发给模型。 to_openai() 是逐字段**手工**构造的，不读这个字段；
     #   若哪天有人把它改成 model_dump()，这条 usage 就会混进请求体，DeepSeek 会 400。
     usage: TokenUsage | None = None
+    # 仅 user：调用方（Go）给这条输入的任务 uid，是重试幂等的键，见 Agent.run_conversation。
+    #
+    # ★ 只挂在 user 消息上；随整条消息的 JSON 落库，不需要 schema 迁移（和 usage 同一个
+    #   做法）：旧行没有这个 key，解析出来就是 None。
+    # ★ 不进 to_openai()：to_openai 是手工逐字段构造的，不读它，所以不会发给 DeepSeek。
+    task_uid: str | None = None
+    # 仅一回合的**终止**纯文本 assistant：这个任务是怎么收尾的。
+    # True = 正常完成（模型自己给出了最终文本）；False = 预算耗尽后的强制收尾。
+    #
+    # ★ 为什么要落库：两种结局落下来都是一条纯文本 assistant，同 task_uid 重发时的
+    #   重放路径光看 transcript 分不出来，预算耗尽的任务会被当成"成功"回给调用方
+    #   （静默的错误答案）。把结局写在终止消息上，重放才能原样还原。
+    # ★ 随整条消息的 JSON 落库，不需要 schema 迁移（和 usage / task_uid 同一个做法）：
+    #   旧行没有这个 key，解析出来就是 None。
+    # ★ 不进 to_openai()：它是手工逐字段构造的，不读这个字段，不会发给模型。
+    # ★ 封口消息（CANCELLED_MARKER / INTERRUPTED_MARKER）不是任务结局，不设置。
+    completed: bool | None = None
 
     @field_validator("usage", mode="wrap")
     @classmethod
